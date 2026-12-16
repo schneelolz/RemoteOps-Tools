@@ -1,20 +1,152 @@
+<div align="center">
+
 # RemoteOps Tools
 
-独立的 [RemoteOps](https://github.com/schneelolz/RemoteOps) 工具中心（Tool Center）轻量小工具仓库。每个工具均编译为单文件、零外部依赖的原生可执行程序，可直接上传至 Relay 工具中心或通过外部 HTTPS 直链下发。
+<img src="assets/remoteops-tools-hero.jpg" alt="RemoteOps Tools：免 Shell 转义、免 ODBC 驱动的原生轻量工具集" width="100%" />
 
-## 目录结构
+**专为 [RemoteOps](https://github.com/schneelolz/RemoteOps) 工具中心（Tool Center）打造的单文件原生小工具集合。**
+**免安装、零外部依赖、免 Shell 转义，让 AI 在受控现场主机上更稳地完成数据库诊断与专项运维。**
 
-- `crates/tool-common`：共用的 MCP STDIO 返回包装（强制通过 `isError: true` 返回可读错误，确保失败后 AI 可顺畅回退）、凭据脱敏与统一超时控制。
-- `tools/db-query`（`remoteops-db-tool`）：轻量数据库诊断与执行工具，支持 **PostgreSQL** 与 **SQL Server**（免 ODBC / 免 PowerShell 转义），提供：
-  - `test_connection`：测试连通性与版本信息
-  - `list_tables`：列出 Schema 与表名
-  - `describe_table`：查看表字段、类型、可空性与默认值
-  - `query_readonly`：单条只读查询（强制只读拦截 + 行数上限 + 超时控制）
-  - `execute_sql`：显式写入/变更 SQL（返回受影响行数）
-- `scripts/Build-ToolPackage.ps1`：一键编译、可选 EV 签名并打包为工具中心标准 ZIP（生成 `SHA256` 与精确字节大小）。
+[![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-f97316)](Cargo.toml)
+[![Target](https://img.shields.io/badge/target-Windows%20x64%20%28Static%20EXE%29-0ea5e9)](#快速构建与打包)
+[![RemoteOps](https://img.shields.io/badge/RemoteOps-Tool%20Center-6366f1)](https://github.com/schneelolz/RemoteOps)
 
-## 构建与打包
+</div>
+
+---
+
+## 为什么需要 RemoteOps Tools？
+
+在 Windows 现场排查 PostgreSQL、SQL Server 等服务时，直接通过 PowerShell / CMD 拼接 SQL 或调用命令行客户端，往往会遇到**引号转义错乱、`$` 变量被吞、多行 SQL 报错、中文乱码或缺少 ODBC/客户端驱动**等问题。
+
+`RemoteOps Tools` 将高频排障能力封装为**纯静态原生可执行程序（STDIO MCP）**，由 Relay 工具中心统一下发并在现场直接拉起：
+
+| 对比维度 | 传统 PowerShell / CMD 拼接 | RemoteOps Tools（如 `db-query`） |
+|---|---|---|
+| **参数与 SQL 传递** | 经过 Shell 解析，易受引号、换行、`$` 符号影响 | 直接通过 `STDIO JSON-RPC` 传入结构化参数，**零 Shell 转义** |
+| **现场环境依赖** | 依赖本机预装 `psql`、`sqlcmd` 或 ODBC 驱动 | 单文件纯静态 `.exe`，**免装驱动、不改系统 PATH** |
+| **凭据安全** | 命令行或临时脚本易留痕 | 账号密码仅在**内存中当次使用**，绝不落盘 |
+| **失败回退** | 报错格式不统一，AI 容易卡住 | 统一通过 `isError: true` 返回可读中文报错，**失败可无缝回退 PowerShell** |
+
+---
+
+## 工作链路与兜底机制
+
+```mermaid
+flowchart LR
+    AI[AI 客户端 / MCP] -->|1. list_resource_tools| Relay[RemoteOps Relay 工具中心]
+    Relay -->|2. 下发校验通过的静态包| Agent[现场 RemoteOps Agent]
+    Agent -->|3. STDIO JSON-RPC| Tool[remoteops-db-tool.exe]
+    Tool -->|原生 TCP / TLS| DB[(PostgreSQL / SQL Server)]
+    Tool -.->|未兼容或连接异常时| Fallback[AI 立即回退 PowerShell / 原生 CLI 继续排查]
+```
+
+> **核心设计原则：工具失败 ≠ 放弃任务。**
+> 所有工具统一复用 `crates/tool-common` 的错误包装，按 MCP 规范通过 `result.isError: true` 透传具体失败原因（网络不可达、认证方式不匹配、老版本协议差异等），确保 AI 能看懂原因并立即回退到 `sqlcmd` / `psql` / PowerShell 继续处理。
+
+---
+
+## 已收录工具
+
+### `db-query`（`remoteops-db-tool.exe`）
+
+单文件轻量数据库诊断与执行工具，内置 **PostgreSQL**（`tokio-postgres`）与 **SQL Server**（`tiberius`）原生驱动，无需现场安装 ODBC 或数据库客户端。
+
+#### 提供能力
+
+| 工具名 | 风险属性 | 用途说明 |
+|---|---|---|
+| `test_connection` | 只读 | 测试数据库连通性，返回服务端版本、当前库名与实际登录身份 |
+| `list_tables` | 只读 | 列出数据库中的表与视图，支持按 Schema 过滤与条数限制 |
+| `describe_table` | 只读 | 查询指定表的字段名、数据类型、是否可空及默认值定义 |
+| `query_readonly` | 只读 | 执行单条只读 SQL（`SELECT` / `WITH` / `SHOW` / `EXPLAIN` / `VALUES`），默认限 200 行（上限 1000 行）与 30 秒超时 |
+| `execute_sql` | 写入 | 显式执行 `INSERT` / `UPDATE` / `DELETE` / `DDL` 等变更 SQL，返回 `rows_affected` |
+
+#### 认证与 TLS 支持
+
+- **认证模式（`auth_mode`）**：
+  - `password`（默认）：PostgreSQL / SQL Server 账号密码认证
+  - `windows_integrated`：SQL Server Windows 集成身份验证（使用当前进程登录凭据，免密连接）
+  - `windows`：指定 Windows 域/本地账号密码认证（SQL Server）
+- **TLS 模式（`tls_mode`）**：支持 `disable`、`prefer`、`require`，并支持 `trust_server_certificate`（默认 `true`，便于内网自签名证书排障）。
+
+#### 调用示例
+
+```json
+// 1. SQL Server Windows 集成认证测试连通性
+{
+  "tool_name": "test_connection",
+  "arguments": {
+    "db_type": "sqlserver",
+    "host": "127.0.0.1",
+    "port": 1433,
+    "database": "master",
+    "auth_mode": "windows_integrated",
+    "tls_mode": "prefer",
+    "trust_server_certificate": true
+  }
+}
+```
+
+```json
+// 2. PostgreSQL 只读查询
+{
+  "tool_name": "query_readonly",
+  "arguments": {
+    "db_type": "postgres",
+    "host": "127.0.0.1",
+    "port": 5432,
+    "database": "app_db",
+    "username": "reader",
+    "password": "your-password",
+    "sql": "SELECT id, name FROM users ORDER BY id DESC LIMIT 20"
+  }
+}
+```
+
+---
+
+## 快速构建与打包
+
+本仓库采用 Cargo Workspace 管理，提供一键编译、可选 EV 代码签名与工具中心标准 ZIP 打包脚本：
 
 ```powershell
+# 1. 编译并打包（默认 release 构建，生成 dist/ 下工具中心标准 ZIP 与 SHA-256）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ToolPackage.ps1 -ToolName db-query
+
+# 2. 若本机已安装 EV 代码签名证书，可附带签名
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ToolPackage.ps1 -ToolName db-query -SignThumbprint <YOUR_CERT_THUMBPRINT>
 ```
+
+打包完成后会生成 `dist/db-query-<version>-windows-x86_64/db-query-<version>-windows-x86_64.zip` 及对应的字节大小和 `SHA256`，可直接通过 RemoteOps Relay 管理台或 `upload_relay_tool_package` + `manage_relay_tools` 上架启用。
+
+### 质量检查
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+---
+
+## 仓库结构与扩展新工具
+
+```text
+RemoteOps-Tools/
+├── Cargo.toml                  # Workspace 统一依赖与版本管理
+├── crates/
+│   └── tool-common/            # 共用 MCP STDIO 封装、isError 错误透传、超时与脱敏辅助
+├── tools/
+│   └── db-query/               # PostgreSQL / SQL Server 诊断与查询工具
+└── scripts/
+    └── Build-ToolPackage.ps1   # 一键编译、EV 签名与工具中心 ZIP 打包脚本
+```
+
+新增小工具时，只需在 `tools/<tool-name>/` 下新建 crate 并依赖 `tool-common`，保持**纯静态单文件、UTF-8 输出、只写临时运行目录、凭据不落盘**即可直接接入工具中心。
+
+---
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
