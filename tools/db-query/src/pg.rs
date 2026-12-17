@@ -94,6 +94,10 @@ fn format_pg_error(prefix: &str, err: &PgError) -> String {
 }
 
 async fn connect_pg(conn: &DbConnectionInput) -> Result<Client, (&'static str, String)> {
+    tool_common::run_connect_with_timeout(conn.timeout_secs, connect_pg_inner(conn)).await
+}
+
+async fn connect_pg_inner(conn: &DbConnectionInput) -> Result<Client, (&'static str, String)> {
     let mut cfg = tokio_postgres::Config::new();
     cfg.host(conn.host.trim())
         .port(conn.resolved_port())

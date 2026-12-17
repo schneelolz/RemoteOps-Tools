@@ -53,9 +53,31 @@ fn redact_kv_secret(input: &str) -> String {
     out
 }
 
+/// 默认建立网络连接的短超时秒数（防止目标主机/端口不可达时傻等完整查询超时）。
+pub const CONNECT_TIMEOUT_SECS: u64 = 8;
+
 /// 统一限定异步操作超时，默认并钳制在 1..=240 秒之间，给 RemoteOps 的 300 秒调用上限留出缓冲。
 pub fn clamp_timeout_secs(requested: Option<u64>, default_secs: u64) -> u64 {
     requested.unwrap_or(default_secs).clamp(1, 240)
+}
+
+/// 带独立短超时的连接建立包装器（固定不超过 `CONNECT_TIMEOUT_SECS` 秒，若外层要求更短则取更短值）。
+pub async fn run_connect_with_timeout<F, T>(
+    requested_timeout_secs: Option<u64>,
+    fut: F,
+) -> Result<T, (&'static str, String)>
+where
+    F: Future<Output = Result<T, (&'static str, String)>>,
+{
+    let secs = requested_timeout_secs
+        .map_or(CONNECT_TIMEOUT_SECS, |t| t.clamp(1, CONNECT_TIMEOUT_SECS));
+    match tokio::time::timeout(Duration::from_secs(secs), fut).await {
+        Ok(res) => res,
+        Err(_) => Err((
+            "connect_timeout",
+            format!("建立连接超时（已超过 {secs} 秒，目标主机或端口可能不可达）"),
+        )),
+    }
 }
 
 /// 带统一超时的异步执行包装器。
@@ -69,7 +91,12 @@ where
     let secs = timeout_secs.clamp(1, 240);
     match tokio::time::timeout(Duration::from_secs(secs), fut).await {
         Ok(res) => res,
-        Err(_) => Err(("timeout", format!("操作超时（已超过 {secs} 秒）"))),
+        Err(_) => Err((
+            "timeout",
+            format!(
+                "操作超时（已超过 {secs} 秒，任务已安全中止）；如确认该操作本身耗时较长，可调大 timeout_secs（最高 240 秒）后重试"
+            ),
+        )),
     }
 }
 

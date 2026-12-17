@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/tool-common",
     "tools/db-query",
+    "tools/host-diag",
 ]
 
 [workspace.package]

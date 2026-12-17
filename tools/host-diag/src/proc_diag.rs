@@ -1,0 +1,261 @@
+use crate::models::InspectProcessesInput;
+use serde_json::{Value, json};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+use sysinfo::{ProcessesToUpdate, System};
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows_sys::Win32::System::RestartManager::{
+    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
+    RmStartSession,
+};
+
+pub async fn inspect_processes(
+    input: InspectProcessesInput,
+) -> Result<Value, (&'static str, String)> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(locked) = input
+            .locked_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return find_locking_processes(locked);
+        }
+        list_processes_sync(&input)
+    })
+    .await
+    .map_err(|e| ("internal_error", format!("进程诊断线程异常：{e}")))?
+}
+
+fn list_processes_sync(input: &InspectProcessesInput) -> Result<Value, (&'static str, String)> {
+    let limit = input.limit.unwrap_or(50).clamp(1, 500);
+    let name_filter = input
+        .name_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let sort_by = input
+        .sort_by
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("memory")
+        .to_ascii_lowercase();
+
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+
+    let mut items: Vec<_> = sys
+        .processes()
+        .iter()
+        .filter_map(|(pid, p)| {
+            let pid_u32 = pid.as_u32();
+            if let Some(target_pid) = input.pid
+                && pid_u32 != target_pid
+            {
+                return None;
+            }
+            let name = p.name().to_string_lossy().into_owned();
+            if let Some(kw) = &name_filter
+                && !name.to_ascii_lowercase().contains(kw)
+            {
+                return None;
+            }
+            let cmd = p
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some((
+                pid_u32,
+                p.parent().map(|pp| pp.as_u32()),
+                name,
+                p.memory(),
+                p.cpu_usage(),
+                p.start_time(),
+                p.exe().map(|e| e.to_string_lossy().into_owned()),
+                cmd,
+            ))
+        })
+        .collect();
+
+    match sort_by.as_str() {
+        "cpu" => items.sort_by(|a, b| b.4.total_cmp(&a.4)),
+        "pid" => items.sort_by_key(|a| a.0),
+        _ => items.sort_by_key(|b| std::cmp::Reverse(b.3)),
+    }
+
+    let truncated = items.len() > limit;
+    let processes: Vec<Value> = items
+        .into_iter()
+        .take(limit)
+        .map(|(pid, ppid, name, mem, cpu, start_time, exe, cmd)| {
+            json!({
+                "pid": pid,
+                "ppid": ppid,
+                "name": name,
+                "memory_mb": ((mem as f64 / 1_048_576.0) * 100.0).round() / 100.0,
+                "cpu_percent": (f64::from(cpu) * 100.0).round() / 100.0,
+                "start_time_unix": start_time,
+                "exe": exe,
+                "cmd": cmd,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "count": processes.len(),
+        "truncated": truncated,
+        "processes": processes,
+    }))
+}
+
+fn find_locking_processes(path_str: &str) -> Result<Value, (&'static str, String)> {
+    let path = Path::new(path_str);
+    if !path.exists() {
+        return Err(("not_found", format!("指定文件不存在：{path_str}")));
+    }
+    if path.is_dir() {
+        return Err((
+            "invalid_input",
+            "Restart Manager 仅支持传入具体文件路径，不支持直接传目录".to_owned(),
+        ));
+    }
+
+    let wide_path: Vec<u16> = OsStr::new(path_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut session_handle = 0u32;
+        let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
+        let rc = RmStartSession(&mut session_handle, 0, session_key.as_mut_ptr());
+        if rc != ERROR_SUCCESS {
+            return Err(("win32_error", format!("启动 Restart Manager 会话失败：错误码 {rc}")));
+        }
+
+        let res = (|| {
+            let resources = [wide_path.as_ptr()];
+            let reg_rc = RmRegisterResources(
+                session_handle,
+                1,
+                resources.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+            if reg_rc != ERROR_SUCCESS {
+                return Err(("win32_error", format!("注册待查文件失败：错误码 {reg_rc}")));
+            }
+
+            let mut needed = 0u32;
+            let mut count = 0u32;
+            let mut reboot_reasons = 0u32;
+            let list_rc = RmGetList(
+                session_handle,
+                &mut needed,
+                &mut count,
+                ptr::null_mut(),
+                &mut reboot_reasons,
+            );
+            if list_rc != ERROR_SUCCESS && list_rc != ERROR_MORE_DATA {
+                return Err(("win32_error", format!("查询文件占用进程失败：错误码 {list_rc}")));
+            }
+            if needed == 0 {
+                return Ok(json!({
+                    "ok": true,
+                    "locked_path": path_str,
+                    "count": 0,
+                    "locking_processes": [],
+                }));
+            }
+
+            let mut infos = vec![std::mem::zeroed::<RM_PROCESS_INFO>(); needed as usize];
+            count = needed;
+            let list_rc2 = RmGetList(
+                session_handle,
+                &mut needed,
+                &mut count,
+                infos.as_mut_ptr(),
+                &mut reboot_reasons,
+            );
+            if list_rc2 != ERROR_SUCCESS {
+                return Err(("win32_error", format!("读取文件占用进程列表失败：错误码 {list_rc2}")));
+            }
+
+            let mut sys = System::new();
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+
+            let mut locking = Vec::with_capacity(count as usize);
+            for info in infos.iter().take(count as usize) {
+                let pid = info.Process.dwProcessId;
+                let app_name = utf16_slice_to_string(&info.strAppName);
+                let svc_short = utf16_slice_to_string(&info.strServiceShortName);
+                let exe = sys
+                    .process(sysinfo::Pid::from_u32(pid))
+                    .and_then(|p| p.exe())
+                    .map(|e| e.to_string_lossy().into_owned());
+                locking.push(json!({
+                    "pid": pid,
+                    "app_name": app_name,
+                    "service_name": if svc_short.is_empty() { None } else { Some(svc_short) },
+                    "exe": exe,
+                }));
+            }
+
+            Ok(json!({
+                "ok": true,
+                "locked_path": path_str,
+                "count": locking.len(),
+                "locking_processes": locking,
+            }))
+        })();
+
+        RmEndSession(session_handle);
+        res
+    }
+}
+
+fn utf16_slice_to_string(slice: &[u16]) -> String {
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inspect_processes_finds_self_and_checks_locked_file() {
+        let self_pid = std::process::id();
+        let res = inspect_processes(InspectProcessesInput {
+            pid: Some(self_pid),
+            ..Default::default()
+        })
+        .await
+        .expect("inspect_processes by pid");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["count"], 1);
+
+        let mut p = std::env::temp_dir();
+        p.push(format!("remoteops_lock_test_{self_pid}.tmp"));
+        let _held = std::fs::File::create(&p).expect("create temp file");
+        let lock_res = inspect_processes(InspectProcessesInput {
+            locked_path: Some(p.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("find_locking_processes");
+        assert_eq!(lock_res["ok"], true);
+        drop(_held);
+        let _ = std::fs::remove_file(&p);
+    }
+}

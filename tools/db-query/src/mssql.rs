@@ -12,6 +12,12 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 async fn connect_mssql(
     conn: &DbConnectionInput,
 ) -> Result<Client<Compat<TcpStream>>, (&'static str, String)> {
+    tool_common::run_connect_with_timeout(conn.timeout_secs, connect_mssql_inner(conn)).await
+}
+
+async fn connect_mssql_inner(
+    conn: &DbConnectionInput,
+) -> Result<Client<Compat<TcpStream>>, (&'static str, String)> {
     let mut cfg = Config::new();
     cfg.host(conn.host.trim());
     cfg.port(conn.resolved_port());

@@ -1,11 +1,15 @@
 mod models;
 mod mssql;
+mod mysql;
 mod pg;
+mod redis_db;
 mod sql_guard;
+mod sqlite;
 
 use crate::models::{
     DbConnectionInput, DbType, DescribeTableInput, ExecuteSqlInput, ListTablesInput,
-    QueryReadonlyInput,
+    QueryReadonlyInput, RedisConnectionInput, RedisExecInput, RedisGetValueInput,
+    RedisScanKeysInput,
 };
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -30,7 +34,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "test_connection",
-        description = "测试 PostgreSQL 或 SQL Server 数据库连接，返回服务端版本、当前库名和登录用户。凭据仅在内存中本次调用使用，不落盘。"
+        description = "测试 PostgreSQL、SQL Server、MySQL 或 SQLite 数据库连接，返回服务端版本、当前库名和登录用户。凭据仅在内存中本次调用使用，不落盘。"
     )]
     async fn test_connection(&self, Parameters(input): Parameters<DbConnectionInput>) -> CallToolResult {
         if let Err((code, msg)) = input.validate() {
@@ -41,6 +45,8 @@ impl DbQueryServer {
             match input.db_type {
                 DbType::Postgres => pg::test_connection(&input).await,
                 DbType::Sqlserver => mssql::test_connection(&input).await,
+                DbType::Mysql => mysql::test_connection(&input).await,
+                DbType::Sqlite => sqlite::test_connection(&input).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -51,7 +57,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "list_tables",
-        description = "列出 PostgreSQL 或 SQL Server 数据库中的表与视图，可按 schema 过滤并限制返回条数。"
+        description = "列出 PostgreSQL、SQL Server、MySQL 或 SQLite 数据库中的表与视图，可按 schema 过滤并限制返回条数。"
     )]
     async fn list_tables(&self, Parameters(input): Parameters<ListTablesInput>) -> CallToolResult {
         if let Err((code, msg)) = input.conn.validate() {
@@ -62,6 +68,8 @@ impl DbQueryServer {
             match input.conn.db_type {
                 DbType::Postgres => pg::list_tables(&input).await,
                 DbType::Sqlserver => mssql::list_tables(&input).await,
+                DbType::Mysql => mysql::list_tables(&input).await,
+                DbType::Sqlite => sqlite::list_tables(&input).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -89,6 +97,8 @@ impl DbQueryServer {
             match input.conn.db_type {
                 DbType::Postgres => pg::describe_table(&input).await,
                 DbType::Sqlserver => mssql::describe_table(&input).await,
+                DbType::Mysql => mysql::describe_table(&input).await,
+                DbType::Sqlite => sqlite::describe_table(&input).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -116,6 +126,8 @@ impl DbQueryServer {
             match input.conn.db_type {
                 DbType::Postgres => pg::query_readonly(&input, timeout).await,
                 DbType::Sqlserver => mssql::query_readonly(&input).await,
+                DbType::Mysql => mysql::query_readonly(&input).await,
+                DbType::Sqlite => sqlite::query_readonly(&input).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -140,9 +152,77 @@ impl DbQueryServer {
             match input.conn.db_type {
                 DbType::Postgres => pg::execute_sql(&input.conn, &input.sql).await,
                 DbType::Sqlserver => mssql::execute_sql(&input.conn, &input.sql).await,
+                DbType::Mysql => mysql::execute_sql(&input.conn, &input.sql).await,
+                DbType::Sqlite => sqlite::execute_sql(&input.conn, &input.sql).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
+            Ok(v) => ok_json(&v),
+            Err((code, msg)) => err_result(code, msg),
+        }
+    }
+
+    #[tool(
+        name = "redis_ping",
+        description = "测试 Redis 连通性并切换逻辑库，返回版本、内存占用与当前 DB Key 总数。"
+    )]
+    async fn redis_ping(&self, Parameters(input): Parameters<RedisConnectionInput>) -> CallToolResult {
+        if let Err((code, msg)) = input.validate() {
+            return err_result(code, msg);
+        }
+        let timeout = clamp_timeout_secs(input.timeout_secs, 15);
+        match run_with_timeout(timeout, redis_db::ping(&input)).await {
+            Ok(v) => ok_json(&v),
+            Err((code, msg)) => err_result(code, msg),
+        }
+    }
+
+    #[tool(
+        name = "redis_scan_keys",
+        description = "使用安全的 SCAN 游标按 pattern 分页扫描 Redis Key，返回名称、类型与 TTL 过期时间（不使用会阻塞服务的 KEYS *）。"
+    )]
+    async fn redis_scan_keys(
+        &self,
+        Parameters(input): Parameters<RedisScanKeysInput>,
+    ) -> CallToolResult {
+        if let Err((code, msg)) = input.conn.validate() {
+            return err_result(code, msg);
+        }
+        let timeout = clamp_timeout_secs(input.conn.timeout_secs, 20);
+        match run_with_timeout(timeout, redis_db::scan_keys(&input)).await {
+            Ok(v) => ok_json(&v),
+            Err((code, msg)) => err_result(code, msg),
+        }
+    }
+
+    #[tool(
+        name = "redis_get_value",
+        description = "只读查看指定 Redis Key 的内容与 TTL，支持 String、Hash、List、Set、ZSet，自动限制大集合返回条数。"
+    )]
+    async fn redis_get_value(
+        &self,
+        Parameters(input): Parameters<RedisGetValueInput>,
+    ) -> CallToolResult {
+        if let Err((code, msg)) = input.conn.validate() {
+            return err_result(code, msg);
+        }
+        let timeout = clamp_timeout_secs(input.conn.timeout_secs, 20);
+        match run_with_timeout(timeout, redis_db::get_value(&input)).await {
+            Ok(v) => ok_json(&v),
+            Err((code, msg)) => err_result(code, msg),
+        }
+    }
+
+    #[tool(
+        name = "redis_exec",
+        description = "显式执行任意 Redis 命令（如 SET / DEL / EXPIRE / HSET 等），结构化传参，无需 Shell 转义。"
+    )]
+    async fn redis_exec(&self, Parameters(input): Parameters<RedisExecInput>) -> CallToolResult {
+        if let Err((code, msg)) = input.conn.validate() {
+            return err_result(code, msg);
+        }
+        let timeout = clamp_timeout_secs(input.conn.timeout_secs, 20);
+        match run_with_timeout(timeout, redis_db::exec_command(&input)).await {
             Ok(v) => ok_json(&v),
             Err((code, msg)) => err_result(code, msg),
         }
@@ -158,7 +238,7 @@ impl ServerHandler for DbQueryServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "RemoteOps 轻量数据库排障工具：支持 PostgreSQL 与 SQL Server 的连接测试、表结构查看、只读查询（query_readonly）及显式写入（execute_sql）。排障优先使用只读工具。",
+                "RemoteOps 轻量数据库排障工具：支持 PostgreSQL、SQL Server、MySQL、SQLite 与 Redis 的连接测试、结构/键查看、只读查询及显式写入。排障优先使用只读工具。",
             )
     }
 }

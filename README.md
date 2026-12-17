@@ -38,7 +38,7 @@ flowchart LR
     AI[AI 客户端 / MCP] -->|1. list_resource_tools| Relay[RemoteOps Relay 工具中心]
     Relay -->|2. 下发校验通过的静态包| Agent[现场 RemoteOps Agent]
     Agent -->|3. STDIO JSON-RPC| Tool[remoteops-db-tool.exe]
-    Tool -->|原生 TCP / TLS| DB[(PostgreSQL / SQL Server)]
+    Tool -->|原生 TCP / TLS / 文件| DB[(PG / SQL Server / MySQL / SQLite / Redis)]
     Tool -.->|未兼容或连接异常时| Fallback[AI 立即回退 PowerShell / 原生 CLI 继续排查]
 ```
 
@@ -51,7 +51,7 @@ flowchart LR
 
 ### `db-query`（`remoteops-db-tool.exe`）
 
-单文件轻量数据库诊断与执行工具，内置 **PostgreSQL**（`tokio-postgres`）与 **SQL Server**（`tiberius`）原生驱动，无需现场安装 ODBC 或数据库客户端。
+单文件轻量数据库诊断与执行工具，内置 **PostgreSQL**（`tokio-postgres`）、**SQL Server**（`tiberius`）、**MySQL / MariaDB**（`mysql_async`）、**SQLite 3**（`rusqlite` 静态内置最新引擎）与 **Redis**（`redis`）原生驱动，无需现场安装 ODBC 或数据库客户端。
 
 #### 提供能力
 
@@ -62,13 +62,18 @@ flowchart LR
 | `describe_table` | 只读 | 查询指定表的字段名、数据类型、是否可空及默认值定义 |
 | `query_readonly` | 只读 | 执行单条只读 SQL（`SELECT` / `WITH` / `SHOW` / `EXPLAIN` / `VALUES`），默认限 200 行（上限 1000 行）与 30 秒超时 |
 | `execute_sql` | 写入 | 显式执行 `INSERT` / `UPDATE` / `DELETE` / `DDL` 等变更 SQL，返回 `rows_affected` |
+| `redis_ping` | 只读 | 测试 Redis 连通性并切换逻辑库，返回版本、内存占用与 Key 总数 |
+| `redis_scan_keys` | 只读 | 使用安全 `SCAN` 游标按 pattern 分页扫描 Key、类型与 TTL |
+| `redis_get_value` | 只读 | 只读查看指定 Key 内容（String / Hash / List / Set / ZSet） |
+| `redis_exec` | 写入/通用 | 显式执行任意 Redis 命令（结构化传参，免 Shell 转义） |
 
 #### 认证与 TLS 支持
 
 - **认证模式（`auth_mode`）**：
-  - `password`（默认）：PostgreSQL / SQL Server 账号密码认证
+  - `password`（默认）：PostgreSQL / SQL Server / MySQL 账号密码认证
   - `windows_integrated`：SQL Server Windows 集成身份验证（使用当前进程登录凭据，免密连接）
   - `windows`：指定 Windows 域/本地账号密码认证（SQL Server）
+  - SQLite 本地文件模式无需填写 `host`、`port`、`username`、`password`，只需在 `database` 传入本地 `.db`/`.sqlite` 文件路径即可。
 - **TLS 模式（`tls_mode`）**：支持 `disable`、`prefer`、`require`，并支持 `trust_server_certificate`（默认 `true`，便于内网自签名证书排障）。
 
 #### 调用示例
@@ -105,6 +110,19 @@ flowchart LR
 }
 ```
 
+### `host-diag`（`remoteops-host-tool.exe`）
+
+单文件纯只读主机综合诊断工具，直接调用 Windows 原生 API 与异步网络栈，解决现场 PowerShell 乱码、表格截断、代理干扰与大日志读取慢等问题。
+
+| 工具名 | 风险属性 | 用途说明 |
+|---|---|---|
+| `host_summary` | 只读 | 一次性采集 OS 版本、开机时长、CPU、内存、各磁盘分区剩余空间与网卡 IP |
+| `list_services` | 只读 | 列出 Windows 服务状态、PID、启动类型与二进制路径，支持名称/状态过滤 |
+| `list_ports` | 只读 | 列出本机 TCP/UDP 监听端口及对应 PID、进程名与可执行路径 |
+| `inspect_processes` | 只读 | 查进程列表（PID/PPID/内存/CPU/命令行）；传入 `locked_path` 可定位占用指定文件的进程 |
+| `tail_log` | 只读 | 从大日志末尾倒序读取最后 N 行，支持关键词/正则、上下文、UTF-8/GBK 自动识别与脱敏 |
+| `probe_network` | 只读 | 纯净网络探测：TCP 端口连通、DNS 解析、TLS 证书与过期天数、只读 HTTP GET/HEAD |
+
 ---
 
 ## 快速构建与打包
@@ -138,7 +156,8 @@ RemoteOps-Tools/
 ├── crates/
 │   └── tool-common/            # 共用 MCP STDIO 封装、isError 错误透传、超时与脱敏辅助
 ├── tools/
-│   └── db-query/               # PostgreSQL / SQL Server 诊断与查询工具
+│   ├── db-query/               # PostgreSQL / SQL Server / MySQL / SQLite / Redis 诊断与查询工具
+│   └── host-diag/              # 主机体检 / 服务端口 / 进程锁文件 / 大日志检索 / 网络证书探测工具
 └── scripts/
     └── Build-ToolPackage.ps1   # 一键编译、EV 签名与工具中心 ZIP 打包脚本
 ```

@@ -10,6 +10,10 @@ pub enum DbType {
     Postgres,
     /// Microsoft SQL Server
     Sqlserver,
+    /// MySQL / MariaDB
+    Mysql,
+    /// SQLite（本地文件数据库）
+    Sqlite,
 }
 
 /// TLS 连接模式。
@@ -41,24 +45,25 @@ pub enum AuthMode {
 /// 数据库连接公共参数（全部保存在内存，不写入磁盘或日志）。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DbConnectionInput {
-    /// 数据库类型：`postgres` 或 `sqlserver`
+    /// 数据库类型：`postgres`、`sqlserver`、`mysql` 或 `sqlite`
     pub db_type: DbType,
-    /// 数据库主机名或 IP 地址
+    /// 数据库主机名或 IP 地址（`sqlite` 模式可省略）
+    #[serde(default)]
     pub host: String,
-    /// 端口号；省略时 postgres 默认 5432，sqlserver 默认 1433
+    /// 端口号；省略时 postgres 默认 5432，sqlserver 默认 1433，mysql 默认 3306（`sqlite` 忽略）
     pub port: Option<u16>,
-    /// 目标数据库名称
+    /// 目标数据库名称（`sqlite` 模式下传本地数据库文件路径，如 `D:\data\app.db`）
     pub database: String,
     /// 认证模式：`password`（默认）、`windows_integrated`（当前 Windows 登录用户免密）、`windows`（指定 Windows 账号）
     #[serde(default)]
     pub auth_mode: AuthMode,
-    /// 登录用户名（`auth_mode = "windows_integrated"` 时可省略）
+    /// 登录用户名（`auth_mode = "windows_integrated"` 或 `sqlite` 模式可省略）
     #[serde(default)]
     pub username: String,
-    /// 登录密码（可选；部分本地测试环境允许空密码，`windows_integrated` 模式可省略）
+    /// 登录密码（可选；部分本地测试环境允许空密码，`windows_integrated` 或 `sqlite` 模式可省略）
     #[serde(default)]
     pub password: String,
-    /// TLS 模式：`disable`（默认）、`prefer`、`require`
+    /// TLS 模式：`disable`（默认）、`prefer`、`require`（`sqlite` 忽略）
     #[serde(default)]
     pub tls_mode: TlsMode,
     /// 启用 TLS 时是否信任自签名或内网证书（默认 true，便于内网排查）
@@ -78,22 +83,35 @@ impl DbConnectionInput {
         self.port.unwrap_or(match self.db_type {
             DbType::Postgres => 5432,
             DbType::Sqlserver => 1433,
+            DbType::Mysql => 3306,
+            DbType::Sqlite => 0,
         })
     }
 
     /// 校验基础连接参数非空且合法。
     pub fn validate(&self) -> Result<(), (&'static str, String)> {
+        if self.database.trim().is_empty() {
+            let msg = if self.db_type == DbType::Sqlite {
+                "SQLite 模式下 database（数据库文件路径）不能为空"
+            } else {
+                "database 不能为空"
+            };
+            return Err(("invalid_input", msg.to_owned()));
+        }
+        if self.db_type == DbType::Sqlite {
+            if self.auth_mode != AuthMode::Password {
+                return Err(("invalid_input", "SQLite 不支持 Windows 认证模式".to_owned()));
+            }
+            return Ok(());
+        }
         if self.host.trim().is_empty() {
             return Err(("invalid_input", "host 不能为空".to_owned()));
         }
-        if self.database.trim().is_empty() {
-            return Err(("invalid_input", "database 不能为空".to_owned()));
+        if self.auth_mode != AuthMode::Password && self.db_type != DbType::Sqlserver {
+            return Err(("invalid_input", "仅 SQL Server 支持 Windows 认证模式".to_owned()));
         }
         if self.auth_mode != AuthMode::WindowsIntegrated && self.username.trim().is_empty() {
             return Err(("invalid_input", "非 Windows 集成认证模式下 username 不能为空".to_owned()));
-        }
-        if self.db_type == DbType::Postgres && self.auth_mode != AuthMode::Password {
-            return Err(("invalid_input", "PostgreSQL 仅支持 password 认证模式".to_owned()));
         }
         if self.resolved_port() == 0 {
             return Err(("invalid_input", "port 不能为 0".to_owned()));
@@ -161,4 +179,128 @@ pub struct ExecuteOutput {
     pub ok: bool,
     pub db_type: DbType,
     pub rows_affected: u64,
+}
+
+/// Redis 连接公共参数（全部保存在内存，不写入磁盘或日志）。
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RedisConnectionInput {
+    /// Redis 主机名或 IP 地址
+    pub host: String,
+    /// 端口号（默认 6379）
+    pub port: Option<u16>,
+    /// 逻辑库索引（默认 0）
+    pub db: Option<i64>,
+    /// ACL 用户名（Redis 6+ 可选）
+    #[serde(default)]
+    pub username: String,
+    /// 登录密码（无密码时可省略）
+    #[serde(default)]
+    pub password: String,
+    /// TLS 模式：`disable`（默认）、`prefer`、`require`
+    #[serde(default)]
+    pub tls_mode: TlsMode,
+    /// 启用 TLS 时是否信任自签名或内网证书（默认 true）
+    #[serde(default = "default_true")]
+    pub trust_server_certificate: bool,
+    /// 超时秒数（默认 15 秒，最高钳制到 240 秒）
+    pub timeout_secs: Option<u64>,
+}
+
+impl RedisConnectionInput {
+    pub fn resolved_port(&self) -> u16 {
+        self.port.unwrap_or(6379)
+    }
+
+    pub fn resolved_db(&self) -> i64 {
+        self.db.unwrap_or(0).max(0)
+    }
+
+    pub fn validate(&self) -> Result<(), (&'static str, String)> {
+        if self.host.trim().is_empty() {
+            return Err(("invalid_input", "Redis host 不能为空".to_owned()));
+        }
+        if self.resolved_port() == 0 {
+            return Err(("invalid_input", "port 不能为 0".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// `redis_scan_keys` 请求参数。
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RedisScanKeysInput {
+    #[serde(flatten)]
+    pub conn: RedisConnectionInput,
+    /// 键匹配模式（默认 `*`）
+    pub pattern: Option<String>,
+    /// 游标起点（默认 `0`）
+    pub cursor: Option<u64>,
+    /// 最多返回键数量（默认 100，最高 500）
+    pub count: Option<usize>,
+}
+
+/// `redis_get_value` 请求参数。
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RedisGetValueInput {
+    #[serde(flatten)]
+    pub conn: RedisConnectionInput,
+    /// 目标 Key 名称
+    pub key: String,
+    /// 集合/列表/哈希等复合结构最多返回元素数（默认 100，最高 500）
+    pub max_items: Option<usize>,
+}
+
+/// `redis_exec` 请求参数（显式执行 Redis 命令）。
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RedisExecInput {
+    #[serde(flatten)]
+    pub conn: RedisConnectionInput,
+    /// Redis 命令名（如 `SET`、`DEL`、`EXPIRE`、`TTL`、`HSET` 等）
+    pub command: String,
+    /// 命令参数列表（按顺序传入，无需 Shell 转义）
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_allows_empty_host_and_username() {
+        let input = DbConnectionInput {
+            db_type: DbType::Sqlite,
+            host: String::new(),
+            port: None,
+            database: "C:\\data\\test.db".to_owned(),
+            auth_mode: AuthMode::Password,
+            username: String::new(),
+            password: String::new(),
+            tls_mode: TlsMode::Disable,
+            trust_server_certificate: true,
+            timeout_secs: None,
+        };
+        assert!(input.validate().is_ok());
+    }
+
+    #[test]
+    fn mysql_resolves_default_port_and_rejects_windows_auth() {
+        let mut input = DbConnectionInput {
+            db_type: DbType::Mysql,
+            host: "127.0.0.1".to_owned(),
+            port: None,
+            database: "app".to_owned(),
+            auth_mode: AuthMode::Password,
+            username: "root".to_owned(),
+            password: String::new(),
+            tls_mode: TlsMode::Disable,
+            trust_server_certificate: true,
+            timeout_secs: None,
+        };
+        assert_eq!(input.resolved_port(), 3306);
+        assert!(input.validate().is_ok());
+
+        input.auth_mode = AuthMode::WindowsIntegrated;
+        assert!(input.validate().is_err());
+    }
 }

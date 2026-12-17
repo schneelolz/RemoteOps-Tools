@@ -1,0 +1,32 @@
+[package]
+name = "remoteops-host-tool"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "RemoteOps 轻量主机综合诊断 MCP 工具（系统体检 / 服务端口 / 进程锁文件 / 大日志检索 / 网络与证书探测）"
+
+[dependencies]
+tool-common = { path = "../../crates/tool-common" }
+anyhow.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+encoding_rs = "0.8"
+regex = "1.11"
+sysinfo = "0.33"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+x509-parser = "0.16"
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_RestartManager",
+    "Win32_System_Services",
+] }

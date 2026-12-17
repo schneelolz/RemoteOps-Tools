@@ -103,9 +103,9 @@ fn tokenize_sql_outside_literals(sql: &str) -> Result<Vec<String>, String> {
             tokens.push("'STR'".to_owned());
             continue;
         }
-        // 跳过双引号或方括号标识符 "..." / [...]
-        if b == b'"' || b == b'[' {
-            let end_char = if b == b'"' { b'"' } else { b']' };
+        // 跳过双引号、反引号或方括号标识符 "..." / `...` / [...]
+        if b == b'"' || b == b'`' || b == b'[' {
+            let end_char = if b == b'[' { b']' } else { b };
             i += 1;
             while i < len && bytes[i] != end_char {
                 i += 1;
@@ -142,6 +142,7 @@ mod tests {
             validate_readonly_sql("-- comment\nWITH t AS (SELECT 1 AS a) SELECT * FROM t").is_ok()
         );
         assert!(validate_readonly_sql("SELECT 'delete from users; drop table x;' AS txt").is_ok());
+        assert!(validate_readonly_sql("SELECT `delete`, `update` FROM `users` LIMIT 10").is_ok());
     }
 
     #[test]

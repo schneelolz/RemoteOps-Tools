@@ -1,7 +1,7 @@
 ﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('db-query')][string]$ToolName,
+    [Parameter(Mandatory)][ValidateSet('db-query', 'host-diag')][string]$ToolName,
     [string]$SignThumbprint,
     [string]$OutputDirectory
 )
@@ -11,6 +11,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $binaryName = switch ($ToolName) {
     'db-query' { 'remoteops-db-tool.exe' }
+    'host-diag' { 'remoteops-host-tool.exe' }
 }
 
 Push-Location $repoRoot
