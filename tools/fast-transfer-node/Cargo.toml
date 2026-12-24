@@ -1,0 +1,18 @@
+[package]
+name = "remoteops-transfer-node"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "RemoteOps 高带宽文件快传中转节点服务端（纯 TLS/TCP 非标端口、离线 HMAC 门票、分块蓄水池缓存）"
+
+[dependencies]
+transfer-proto = { path = "../../crates/transfer-proto" }
+anyhow.workspace = true
+rcgen = "0.13"
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true

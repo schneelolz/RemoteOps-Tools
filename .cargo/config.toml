@@ -1,0 +1,3 @@
+# Windows MSVC 目标默认静态链接 CRT，避免干净现场机器缺少 VCRUNTIME140.dll 无法启动。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

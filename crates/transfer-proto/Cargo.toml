@@ -1,0 +1,17 @@
+[package]
+name = "transfer-proto"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "RemoteOps 文件快传共用协议、离线 HMAC 门票、TLS 证书指纹校验与分块蓄水池缓存"
+
+[dependencies]
+anyhow.workspace = true
+hmac.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true

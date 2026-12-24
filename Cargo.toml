@@ -2,8 +2,11 @@
 resolver = "2"
 members = [
     "crates/tool-common",
+    "crates/transfer-proto",
     "tools/db-query",
     "tools/host-diag",
+    "tools/fast-transfer-node",
+    "tools/fast-transfer",
 ]
 
 [workspace.package]
@@ -14,11 +17,15 @@ authors = ["RemoteOps Tools Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
+hmac = "0.12"
 rmcp = { version = "3.12", features = ["server", "transport-io"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 tokio = { version = "1.47", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [profile.release]
 opt-level = "z"

@@ -1,7 +1,7 @@
 ﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('db-query', 'host-diag')][string]$ToolName,
+    [Parameter(Mandatory)][ValidateSet('db-query', 'host-diag', 'fast-transfer')][string]$ToolName,
     [string]$SignThumbprint,
     [string]$OutputDirectory
 )
@@ -12,6 +12,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $binaryName = switch ($ToolName) {
     'db-query' { 'remoteops-db-tool.exe' }
     'host-diag' { 'remoteops-host-tool.exe' }
+    'fast-transfer' { 'remoteops-transfer-tool.exe' }
 }
 
 Push-Location $repoRoot
