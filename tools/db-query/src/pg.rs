@@ -546,7 +546,7 @@ fn decode_pg_numeric_wire(raw: &[u8]) -> Result<String, String> {
     }
 
     let mut digits = Vec::with_capacity(ndigits);
-    for chunk in raw[8..].chunks_exact(2) {
+    for chunk in raw[8..].as_chunks::<2>().0 {
         let d = u16::from_be_bytes([chunk[0], chunk[1]]);
         if d >= 10_000 {
             return Err(format!("PG NUMERIC 非法万进制位：{d}"));
