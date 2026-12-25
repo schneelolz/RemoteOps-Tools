@@ -2,84 +2,83 @@
 
 # RemoteOps Tools
 
-<img src="assets/remoteops-tools-hero.jpg" alt="RemoteOps Tools：免 Shell 转义、免 ODBC 驱动的原生轻量工具集" width="100%" />
+<img src="assets/remoteops-tools-hero.jpg" alt="RemoteOps Tools: Zero-Shell-Escape, Zero-ODBC Native Utilities for AI Operations" width="100%" />
 
-**专为 [RemoteOps](https://github.com/schneelolz/RemoteOps) 工具中心（Tool Center）打造的单文件原生小工具集合。**
-**免安装、零外部依赖、免 Shell 转义，让 AI 在受控现场主机上更稳地完成数据库诊断与专项运维。**
+**Single-binary, zero-dependency native utilities built for the [RemoteOps](https://github.com/schneelolz/RemoteOps) Tool Center.**
+**No ODBC drivers, no Shell escaping bugs — reliable database and host diagnostics for AI agents on controlled field machines.**
+
+[English](README.md) · [简体中文](README.zh-CN.md) · [RemoteOps](https://github.com/schneelolz/RemoteOps)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-f97316)](Cargo.toml)
-[![Target](https://img.shields.io/badge/target-Windows%20x64%20%28Static%20EXE%29-0ea5e9)](#快速构建与打包)
+[![Target](https://img.shields.io/badge/target-Windows%20x64%20%28Static%20EXE%29-0ea5e9)](#build--package)
 [![RemoteOps](https://img.shields.io/badge/RemoteOps-Tool%20Center-6366f1)](https://github.com/schneelolz/RemoteOps)
 
 </div>
 
 ---
 
-## 为什么需要 RemoteOps Tools？
+## Why RemoteOps Tools?
 
-在 Windows 现场排查 PostgreSQL、SQL Server 等服务时，直接通过 PowerShell / CMD 拼接 SQL 或调用命令行客户端，往往会遇到**引号转义错乱、`$` 变量被吞、多行 SQL 报错、中文乱码或缺少 ODBC/客户端驱动**等问题。
+When AI agents troubleshoot PostgreSQL, SQL Server, MySQL, Redis, or Windows services via raw PowerShell / CMD strings, they constantly hit **quote escaping bugs, swallowed `$` variables, multiline SQL errors, console encoding garbling, or missing ODBC/CLI clients**.
 
-`RemoteOps Tools` 将高频排障能力封装为**纯静态原生可执行程序（STDIO MCP）**，由 Relay 工具中心统一下发并在现场直接拉起：
+`RemoteOps Tools` packages high-frequency diagnostic primitives into **pure static native executables (STDIO MCP)** distributed on demand by the RemoteOps Relay Tool Center:
 
-| 对比维度 | 传统 PowerShell / CMD 拼接 | RemoteOps Tools（如 `db-query`） |
+| Dimension | Raw PowerShell / CMD | RemoteOps Tools (`db-query` / `host-diag`) |
 |---|---|---|
-| **参数与 SQL 传递** | 经过 Shell 解析，易受引号、换行、`$` 符号影响 | 直接通过 `STDIO JSON-RPC` 传入结构化参数，**零 Shell 转义** |
-| **现场环境依赖** | 依赖本机预装 `psql`、`sqlcmd` 或 ODBC 驱动 | 单文件纯静态 `.exe`，**免装驱动、不改系统 PATH** |
-| **凭据安全** | 命令行或临时脚本易留痕 | 账号密码仅在**内存中当次使用**，绝不落盘 |
-| **失败回退** | 报错格式不统一，AI 容易卡住 | 统一通过 `isError: true` 返回可读中文报错，**失败可无缝回退 PowerShell** |
+| **Parameters & SQL** | Parsed by Shell; fragile with quotes, newlines, `$` | Structured `STDIO JSON-RPC` arguments — **zero Shell escaping** |
+| **Host Dependencies** | Requires `psql`, `sqlcmd`, or ODBC drivers on target | Single static `.exe` — **no installers, no PATH changes** |
+| **Credential Safety** | Easy to leak in command history or temp scripts | Credentials live **in memory for one call only** — never written to disk |
+| **Graceful Fallback** | Inconsistent CLI errors stall AI agents | Standardized MCP `isError: true` reasons — **clean fallback to PowerShell/CLI** |
 
 ---
 
-## 工作链路与兜底机制
+## Architecture & Fallback Design
 
 ```mermaid
 flowchart LR
-    AI[AI 客户端 / MCP] -->|1. list_resource_tools| Relay[RemoteOps Relay 工具中心]
-    Relay -->|2. 下发校验通过的静态包| Agent[现场 RemoteOps Agent]
-    Agent -->|3. STDIO JSON-RPC| Tool[remoteops-db-tool.exe]
-    Tool -->|原生 TCP / TLS / 文件| DB[(PG / SQL Server / MySQL / SQLite / Redis)]
-    Tool -.->|未兼容或连接异常时| Fallback[AI 立即回退 PowerShell / 原生 CLI 继续排查]
+    AI[AI Client / MCP] -->|1. list_resource_tools| Relay[RemoteOps Relay Tool Center]
+    Relay -->|2. Signed static package| Agent[Field RemoteOps Agent]
+    Agent -->|3. STDIO JSON-RPC| Tool[remoteops-db-tool.exe / host-tool.exe]
+    Tool -->|Native TCP / TLS / Win32 API| Target[(PG / SQL Server / MySQL / SQLite / Redis / OS)]
+    Tool -.->|Incompatible or unreachable| Fallback[AI falls back to PowerShell / native CLI]
 ```
 
-> **核心设计原则：工具失败 ≠ 放弃任务。**
-> 所有工具统一复用 `crates/tool-common` 的错误包装，按 MCP 规范通过 `result.isError: true` 透传具体失败原因（网络不可达、认证方式不匹配、老版本协议差异等），确保 AI 能看懂原因并立即回退到 `sqlcmd` / `psql` / PowerShell 继续处理。
+> **Core design rule: tool failure ≠ failed investigation.**
+> Every binary shares `crates/tool-common` error wrapping and surfaces structured MCP `result.isError: true` details (network unreachable, auth mismatch, legacy protocol, etc.) so the AI can immediately fall back to `sqlcmd`, `psql`, or PowerShell.
 
 ---
 
-## 已收录工具
+## Included Tools
 
-### `db-query`（`remoteops-db-tool.exe`）
+### 1. `db-query` (`remoteops-db-tool.exe`)
 
-单文件轻量数据库诊断与执行工具，内置 **PostgreSQL**（`tokio-postgres`）、**SQL Server**（`tiberius`）、**MySQL / MariaDB**（`mysql_async`）、**SQLite 3**（`rusqlite` 静态内置最新引擎）与 **Redis**（`redis`）原生驱动，无需现场安装 ODBC 或数据库客户端。
+Single-file database diagnostics & query runner with native Rust drivers compiled in: **PostgreSQL** (`tokio-postgres`), **SQL Server** (`tiberius`), **MySQL / MariaDB** (`mysql_async`), **SQLite 3** (`rusqlite` bundled), and **Redis** (`redis`).
 
-#### 提供能力
-
-| 工具名 | 风险属性 | 用途说明 |
+| Tool | Risk | Description |
 |---|---|---|
-| `test_connection` | 只读 | 测试数据库连通性，返回服务端版本、当前库名与实际登录身份 |
-| `list_tables` | 只读 | 列出数据库中的表与视图，支持按 Schema 过滤与条数限制 |
-| `describe_table` | 只读 | 查询指定表的字段名、数据类型、是否可空及默认值定义 |
-| `query_readonly` | 只读 | 执行单条只读 SQL（`SELECT` / `WITH` / `SHOW` / `EXPLAIN` / `VALUES`），默认限 200 行（上限 1000 行）与 30 秒超时 |
-| `execute_sql` | 写入 | 显式执行 `INSERT` / `UPDATE` / `DELETE` / `DDL` 等变更 SQL，返回 `rows_affected` |
-| `redis_ping` | 只读 | 测试 Redis 连通性并切换逻辑库，返回版本、内存占用与 Key 总数 |
-| `redis_scan_keys` | 只读 | 使用安全 `SCAN` 游标按 pattern 分页扫描 Key、类型与 TTL |
-| `redis_get_value` | 只读 | 只读查看指定 Key 内容（String / Hash / List / Set / ZSet） |
-| `redis_exec` | 写入/通用 | 显式执行任意 Redis 命令（结构化传参，免 Shell 转义） |
+| `test_connection` | Read-only | Verify connectivity, server version, active database, and effective login identity |
+| `list_tables` | Read-only | List tables and views with optional schema filtering and row limit |
+| `describe_table` | Read-only | Inspect columns, data types, nullability, and default values |
+| `query_readonly` | Read-only | Execute single read-only SQL (`SELECT` / `WITH` / `SHOW` / `EXPLAIN` / `VALUES`), default 200 rows (max 1,000), 30s timeout |
+| `execute_sql` | Write | Explicitly run `INSERT` / `UPDATE` / `DELETE` / `DDL` statements and return `rows_affected` |
+| `redis_ping` | Read-only | Check Redis connectivity, logical DB selection, version, memory usage, and key count |
+| `redis_scan_keys` | Read-only | Cursor-based `SCAN` pagination by pattern with key types and TTLs |
+| `redis_get_value` | Read-only | Read-only inspection of String / Hash / List / Set / ZSet keys |
+| `redis_exec` | Write / General | Execute structured Redis commands with zero Shell escaping |
 
-#### 认证与 TLS 支持
+#### Auth & TLS Support
 
-- **认证模式（`auth_mode`）**：
-  - `password`（默认）：PostgreSQL / SQL Server / MySQL 账号密码认证
-  - `windows_integrated`：SQL Server Windows 集成身份验证（使用当前进程登录凭据，免密连接）
-  - `windows`：指定 Windows 域/本地账号密码认证（SQL Server）
-  - SQLite 本地文件模式无需填写 `host`、`port`、`username`、`password`，只需在 `database` 传入本地 `.db`/`.sqlite` 文件路径即可。
-- **TLS 模式（`tls_mode`）**：支持 `disable`、`prefer`、`require`，并支持 `trust_server_certificate`（默认 `true`，便于内网自签名证书排障）。
+- **Authentication (`auth_mode`)**:
+  - `password` (default): PostgreSQL / SQL Server / MySQL username & password
+  - `windows_integrated`: SQL Server Windows Integrated Auth (uses current process identity, passwordless)
+  - `windows`: Explicit Windows domain/local credentials (SQL Server)
+  - SQLite mode only requires the local `.db` / `.sqlite` path in `database` (no `host`/`port`/`username`/`password`).
+- **TLS (`tls_mode`)**: `disable`, `prefer`, `require`, plus `trust_server_certificate` (default `true` for internal self-signed certs).
 
-#### 调用示例
+#### Example Payloads
 
 ```json
-// 1. SQL Server Windows 集成认证测试连通性
 {
   "tool_name": "test_connection",
   "arguments": {
@@ -95,7 +94,6 @@ flowchart LR
 ```
 
 ```json
-// 2. PostgreSQL 只读查询
 {
   "tool_name": "query_readonly",
   "arguments": {
@@ -110,36 +108,38 @@ flowchart LR
 }
 ```
 
-### `host-diag`（`remoteops-host-tool.exe`）
+---
 
-单文件纯只读主机综合诊断工具，直接调用 Windows 原生 API 与异步网络栈，解决现场 PowerShell 乱码、表格截断、代理干扰与大日志读取慢等问题。
+### 2. `host-diag` (`remoteops-host-tool.exe`)
 
-| 工具名 | 风险属性 | 用途说明 |
+Single-file read-only Windows host diagnostics utility using native Win32 APIs and an async network stack — eliminating PowerShell encoding issues, truncated tables, proxy interference, and slow large-log reads.
+
+| Tool | Risk | Description |
 |---|---|---|
-| `host_summary` | 只读 | 一次性采集 OS 版本、开机时长、CPU、内存、各磁盘分区剩余空间与网卡 IP |
-| `list_services` | 只读 | 列出 Windows 服务状态、PID、启动类型与二进制路径，支持名称/状态过滤 |
-| `list_ports` | 只读 | 列出本机 TCP/UDP 监听端口及对应 PID、进程名与可执行路径 |
-| `inspect_processes` | 只读 | 查进程列表（PID/PPID/内存/CPU/命令行）；传入 `locked_path` 可定位占用指定文件的进程 |
-| `tail_log` | 只读 | 从大日志末尾倒序读取最后 N 行，支持关键词/正则、上下文、UTF-8/GBK 自动识别与脱敏 |
-| `probe_network` | 只读 | 纯净网络探测：TCP 端口连通、DNS 解析、TLS 证书与过期天数、只读 HTTP GET/HEAD |
+| `host_summary` | Read-only | OS version, uptime, CPU, memory, per-volume free disk space, and NIC IP addresses in one call |
+| `list_services` | Read-only | Windows services with status, PID, start type, binary path, and name/status filtering |
+| `list_ports` | Read-only | Listening TCP/UDP ports mapped to PID, process name, and executable path |
+| `inspect_processes` | Read-only | Process list (PID/PPID/memory/CPU/command line); pass `locked_path` to identify processes locking a file |
+| `tail_log` | Read-only | Reverse-read last N lines from large log files with keyword/regex match, context, UTF-8/GBK auto-detection, and redaction |
+| `probe_network` | Read-only | Clean TCP port check, DNS lookup, TLS certificate expiry check, and read-only HTTP GET/HEAD |
 
 ---
 
-## 快速构建与打包
+## Build & Package
 
-本仓库采用 Cargo Workspace 管理，提供一键编译、可选 EV 代码签名与工具中心标准 ZIP 打包脚本：
+Managed as a Cargo workspace with one-command release builds, optional EV Authenticode signing, and Tool Center ZIP packaging:
 
 ```powershell
-# 1. 编译并打包（默认 release 构建，生成 dist/ 下工具中心标准 ZIP 与 SHA-256）
+# 1. Build & package (release build -> Tool Center ZIP + SHA-256 under dist/)
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ToolPackage.ps1 -ToolName db-query
 
-# 2. 若本机已安装 EV 代码签名证书，可附带签名
+# 2. Optional: sign with local EV code-signing certificate
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ToolPackage.ps1 -ToolName db-query -SignThumbprint <YOUR_CERT_THUMBPRINT>
 ```
 
-打包完成后会生成 `dist/db-query-<version>-windows-x86_64/db-query-<version>-windows-x86_64.zip` 及对应的字节大小和 `SHA256`，可直接通过 RemoteOps Relay 管理台或 `upload_relay_tool_package` + `manage_relay_tools` 上架启用。
+Outputs `dist/db-query-<version>-windows-x86_64/db-query-<version>-windows-x86_64.zip` along with byte size and `SHA256`, ready to upload via the RemoteOps Relay Admin UI or `upload_relay_tool_package` + `manage_relay_tools`.
 
-### 质量检查
+### Quality Checks
 
 ```powershell
 cargo test --workspace
@@ -148,24 +148,29 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ---
 
-## 仓库结构与扩展新工具
+## Repository Layout & Adding Tools
 
 ```text
 RemoteOps-Tools/
-├── Cargo.toml                  # Workspace 统一依赖与版本管理
+├── Cargo.toml                  # Shared workspace dependencies and versioning
 ├── crates/
-│   └── tool-common/            # 共用 MCP STDIO 封装、isError 错误透传、超时与脱敏辅助
+│   └── tool-common/            # Shared STDIO MCP framing, isError passthrough, timeout & redaction helpers
 ├── tools/
-│   ├── db-query/               # PostgreSQL / SQL Server / MySQL / SQLite / Redis 诊断与查询工具
-│   └── host-diag/              # 主机体检 / 服务端口 / 进程锁文件 / 大日志检索 / 网络证书探测工具
+│   ├── db-query/               # PostgreSQL / SQL Server / MySQL / SQLite / Redis diagnostics
+│   ├── host-diag/              # Host summary / services / ports / locked-file processes / log tail / network probe
+│   └── fast-transfer*/         # Experimental high-speed transfer crates (not yet in stable release bundles)
 └── scripts/
-    └── Build-ToolPackage.ps1   # 一键编译、EV 签名与工具中心 ZIP 打包脚本
+    └── Build-ToolPackage.ps1   # Build, optional EV sign, and Tool Center ZIP packager
 ```
 
-新增小工具时，只需在 `tools/<tool-name>/` 下新建 crate 并依赖 `tool-common`，保持**纯静态单文件、UTF-8 输出、只写临时运行目录、凭据不落盘**即可直接接入工具中心。
+To add a new tool, create a crate under `tools/<tool-name>/` depending on `tool-common`, keep it **static single-file, UTF-8 output, temp-dir only, zero credentials on disk**, and package with `Build-ToolPackage.ps1`.
 
 ---
 
-## 许可证
+## License
 
-本项目基于 [MIT License](LICENSE) 开源。
+Released under the [MIT License](LICENSE).
+
+---
+
+<sub>**Sponsor:** Built and maintained by the creator of <a href="https://coderplant.com">CoderPlant</a> — a pay-as-you-go AI API gateway for Claude Code, Codex CLI, Cline, and Gemini built for solo devs & small teams (no per-seat fees, non-expiring credits, crypto accepted).</sub>
