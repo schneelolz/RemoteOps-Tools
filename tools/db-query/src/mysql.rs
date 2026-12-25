@@ -1,7 +1,9 @@
+use crate::limits::{RowAccumulator, format_blob_summary, truncate_cell_string};
 use crate::models::{
     DbConnectionInput, DbType, DescribeTableInput, ExecuteOutput, ListTablesInput, QueryOutput,
     QueryReadonlyInput, TlsMode,
 };
+use futures_util::TryStreamExt;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, OptsBuilder, Row, SslOpts, Value as MyValue};
 use serde_json::{Value, json};
@@ -46,22 +48,45 @@ async fn connect_mysql_inner(conn: &DbConnectionInput) -> Result<Conn, (&'static
             .map_err(|e| ("connect_failed", format!("MySQL TLS 连接失败：{e}"))),
         TlsMode::Prefer => match Conn::new(build_opts(conn, true)).await {
             Ok(c) => Ok(c),
-            Err(_) => Conn::new(build_opts(conn, false))
-                .await
-                .map_err(|e| ("connect_failed", format!("MySQL 连接失败（已尝试 TLS 与明文）：{e}"))),
+            Err(_) => Conn::new(build_opts(conn, false)).await.map_err(|e| {
+                (
+                    "connect_failed",
+                    format!("MySQL 连接失败（已尝试 TLS 与明文）：{e}"),
+                )
+            }),
         },
     }
 }
 
-pub async fn test_connection(conn: &DbConnectionInput) -> Result<Value, (&'static str, String)> {
+async fn apply_session_timeout(client: &mut Conn, timeout_secs: u64) {
+    let secs = timeout_secs.clamp(1, 240);
+    let ms = secs.saturating_mul(1000);
+    // MySQL 5.7.8+ 支持 max_execution_time（毫秒）；若兼容库如 MariaDB 不支持则回退到 max_statement_time（秒）。
+    if client
+        .query_drop(format!("SET SESSION max_execution_time = {ms}"))
+        .await
+        .is_err()
+    {
+        let _ = client
+            .query_drop(format!("SET SESSION max_statement_time = {secs}"))
+            .await;
+    }
+}
+
+pub async fn test_connection(
+    conn: &DbConnectionInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let mut client = connect_mysql(conn).await?;
+    apply_session_timeout(&mut client, timeout_secs).await;
     let row: Option<(String, Option<String>, String)> = client
         .query_first("SELECT VERSION(), DATABASE(), CURRENT_USER()")
         .await
         .map_err(|e| ("query_failed", format!("MySQL 握手查询失败：{e}")))?;
     let _ = client.disconnect().await;
 
-    let (ver, db, usr) = row.ok_or_else(|| ("query_failed", "MySQL 握手查询未返回结果".to_owned()))?;
+    let (ver, db, usr) =
+        row.ok_or_else(|| ("query_failed", "MySQL 握手查询未返回结果".to_owned()))?;
     Ok(json!({
         "ok": true,
         "db_type": DbType::Mysql,
@@ -71,8 +96,12 @@ pub async fn test_connection(conn: &DbConnectionInput) -> Result<Value, (&'stati
     }))
 }
 
-pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str, String)> {
+pub async fn list_tables(
+    input: &ListTablesInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let mut client = connect_mysql(&input.conn).await?;
+    apply_session_timeout(&mut client, timeout_secs).await;
     let limit = input.limit.unwrap_or(200).clamp(1, 1000) as u64;
 
     let rows: Vec<(String, String, String)> = match input
@@ -125,8 +154,12 @@ pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str
     }))
 }
 
-pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'static str, String)> {
+pub async fn describe_table(
+    input: &DescribeTableInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let mut client = connect_mysql(&input.conn).await?;
+    apply_session_timeout(&mut client, timeout_secs).await;
     let (schema, table) = split_schema_table(
         input.schema.as_deref(),
         &input.table,
@@ -173,8 +206,12 @@ pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'stat
     }))
 }
 
-pub async fn query_readonly(input: &QueryReadonlyInput) -> Result<QueryOutput, (&'static str, String)> {
+pub async fn query_readonly(
+    input: &QueryReadonlyInput,
+    timeout_secs: u64,
+) -> Result<QueryOutput, (&'static str, String)> {
     let mut client = connect_mysql(&input.conn).await?;
+    apply_session_timeout(&mut client, timeout_secs).await;
     let max_rows = input.max_rows.unwrap_or(200).clamp(1, 1000);
 
     client
@@ -182,48 +219,64 @@ pub async fn query_readonly(input: &QueryReadonlyInput) -> Result<QueryOutput, (
         .await
         .map_err(|e| ("query_failed", format!("设置 MySQL 只读会话失败：{e}")))?;
 
-    let all_rows: Vec<Row> = client
-        .query(input.sql.trim())
+    let mut result = client
+        .query_iter(input.sql.trim())
         .await
         .map_err(|e| ("query_failed", format!("MySQL 查询失败：{e}")))?;
-    let _ = client.disconnect().await;
 
-    let truncated = all_rows.len() > max_rows;
-    let take_count = all_rows.len().min(max_rows);
-    let columns: Vec<String> = all_rows
-        .first()
-        .map(|r| {
-            r.columns_ref()
-                .iter()
-                .map(|c| c.name_str().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let rows: Vec<Vec<Value>> = all_rows[..take_count]
+    let columns: Vec<String> = result
+        .columns_ref()
         .iter()
-        .map(|row| {
-            (0..row.len())
-                .map(|idx| mysql_value_to_json(row.as_ref(idx)))
-                .collect()
-        })
+        .map(|c| c.name_str().into_owned())
         .collect();
+    let mut acc = RowAccumulator::new(max_rows, &columns);
+
+    if let Some(mut stream) = result
+        .stream::<Row>()
+        .await
+        .map_err(|e| ("query_failed", format!("初始化 MySQL 结果流失败：{e}")))?
+    {
+        while let Some(row) = stream
+            .try_next()
+            .await
+            .map_err(|e| ("query_failed", format!("读取 MySQL 行数据失败：{e}")))?
+        {
+            let row_vals: Vec<Value> = (0..row.len())
+                .map(|idx| mysql_value_to_json(row.as_ref(idx)))
+                .collect();
+            if !acc.push_row(row_vals) {
+                break;
+            }
+        }
+    }
+
+    if !acc.truncated {
+        let _ = result.drop_result().await;
+        let _ = client.disconnect().await;
+    } else {
+        // 提前截断时直接释放结果集与连接，避免 drop_result() 排空剩余大结果集导致卡顿。
+        drop(result);
+        drop(client);
+    }
 
     Ok(QueryOutput {
         ok: true,
         db_type: DbType::Mysql,
         columns,
-        row_count: rows.len(),
-        rows,
-        truncated,
+        row_count: acc.rows.len(),
+        rows: acc.rows,
+        truncated: acc.truncated,
+        truncated_reason: acc.truncated_reason,
     })
 }
 
 pub async fn execute_sql(
     conn: &DbConnectionInput,
     sql: &str,
+    timeout_secs: u64,
 ) -> Result<ExecuteOutput, (&'static str, String)> {
     let mut client = connect_mysql(conn).await?;
+    apply_session_timeout(&mut client, timeout_secs).await;
     client
         .query_drop(sql.trim())
         .await
@@ -266,12 +319,9 @@ fn mysql_value_to_json(val: Option<&MyValue>) -> Value {
         MyValue::UInt(u) => json!(u),
         MyValue::Float(f) => json!(f),
         MyValue::Double(d) => json!(d),
-        MyValue::Bytes(bytes) => match String::from_utf8(bytes.clone()) {
-            Ok(s) => Value::String(s),
-            Err(_) => {
-                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                Value::String(format!("0x{hex}"))
-            }
+        MyValue::Bytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => truncate_cell_string(s),
+            Err(_) => format_blob_summary(bytes),
         },
         MyValue::Date(y, m, d, h, min, s, us) => {
             if *h == 0 && *min == 0 && *s == 0 && *us == 0 {

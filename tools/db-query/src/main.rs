@@ -1,3 +1,4 @@
+mod limits;
 mod models;
 mod mssql;
 mod mysql;
@@ -36,17 +37,20 @@ impl DbQueryServer {
         name = "test_connection",
         description = "测试 PostgreSQL、SQL Server、MySQL 或 SQLite 数据库连接，返回服务端版本、当前库名和登录用户。凭据仅在内存中本次调用使用，不落盘。"
     )]
-    async fn test_connection(&self, Parameters(input): Parameters<DbConnectionInput>) -> CallToolResult {
+    async fn test_connection(
+        &self,
+        Parameters(input): Parameters<DbConnectionInput>,
+    ) -> CallToolResult {
         if let Err((code, msg)) = input.validate() {
             return err_result(code, msg);
         }
         let timeout = clamp_timeout_secs(input.timeout_secs, 15);
         let fut = async {
             match input.db_type {
-                DbType::Postgres => pg::test_connection(&input).await,
-                DbType::Sqlserver => mssql::test_connection(&input).await,
-                DbType::Mysql => mysql::test_connection(&input).await,
-                DbType::Sqlite => sqlite::test_connection(&input).await,
+                DbType::Postgres => pg::test_connection(&input, timeout).await,
+                DbType::Sqlserver => mssql::test_connection(&input, timeout).await,
+                DbType::Mysql => mysql::test_connection(&input, timeout).await,
+                DbType::Sqlite => sqlite::test_connection(&input, timeout).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -66,10 +70,10 @@ impl DbQueryServer {
         let timeout = clamp_timeout_secs(input.conn.timeout_secs, 20);
         let fut = async {
             match input.conn.db_type {
-                DbType::Postgres => pg::list_tables(&input).await,
-                DbType::Sqlserver => mssql::list_tables(&input).await,
-                DbType::Mysql => mysql::list_tables(&input).await,
-                DbType::Sqlite => sqlite::list_tables(&input).await,
+                DbType::Postgres => pg::list_tables(&input, timeout).await,
+                DbType::Sqlserver => mssql::list_tables(&input, timeout).await,
+                DbType::Mysql => mysql::list_tables(&input, timeout).await,
+                DbType::Sqlite => sqlite::list_tables(&input, timeout).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -95,10 +99,10 @@ impl DbQueryServer {
         let timeout = clamp_timeout_secs(input.conn.timeout_secs, 20);
         let fut = async {
             match input.conn.db_type {
-                DbType::Postgres => pg::describe_table(&input).await,
-                DbType::Sqlserver => mssql::describe_table(&input).await,
-                DbType::Mysql => mysql::describe_table(&input).await,
-                DbType::Sqlite => sqlite::describe_table(&input).await,
+                DbType::Postgres => pg::describe_table(&input, timeout).await,
+                DbType::Sqlserver => mssql::describe_table(&input, timeout).await,
+                DbType::Mysql => mysql::describe_table(&input, timeout).await,
+                DbType::Sqlite => sqlite::describe_table(&input, timeout).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -125,9 +129,9 @@ impl DbQueryServer {
         let fut = async {
             match input.conn.db_type {
                 DbType::Postgres => pg::query_readonly(&input, timeout).await,
-                DbType::Sqlserver => mssql::query_readonly(&input).await,
-                DbType::Mysql => mysql::query_readonly(&input).await,
-                DbType::Sqlite => sqlite::query_readonly(&input).await,
+                DbType::Sqlserver => mssql::query_readonly(&input, timeout).await,
+                DbType::Mysql => mysql::query_readonly(&input, timeout).await,
+                DbType::Sqlite => sqlite::query_readonly(&input, timeout).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -150,10 +154,10 @@ impl DbQueryServer {
         let timeout = clamp_timeout_secs(input.conn.timeout_secs, 30);
         let fut = async {
             match input.conn.db_type {
-                DbType::Postgres => pg::execute_sql(&input.conn, &input.sql).await,
-                DbType::Sqlserver => mssql::execute_sql(&input.conn, &input.sql).await,
-                DbType::Mysql => mysql::execute_sql(&input.conn, &input.sql).await,
-                DbType::Sqlite => sqlite::execute_sql(&input.conn, &input.sql).await,
+                DbType::Postgres => pg::execute_sql(&input.conn, &input.sql, timeout).await,
+                DbType::Sqlserver => mssql::execute_sql(&input.conn, &input.sql, timeout).await,
+                DbType::Mysql => mysql::execute_sql(&input.conn, &input.sql, timeout).await,
+                DbType::Sqlite => sqlite::execute_sql(&input.conn, &input.sql, timeout).await,
             }
         };
         match run_with_timeout(timeout, fut).await {
@@ -166,7 +170,10 @@ impl DbQueryServer {
         name = "redis_ping",
         description = "测试 Redis 连通性并切换逻辑库，返回版本、内存占用与当前 DB Key 总数。"
     )]
-    async fn redis_ping(&self, Parameters(input): Parameters<RedisConnectionInput>) -> CallToolResult {
+    async fn redis_ping(
+        &self,
+        Parameters(input): Parameters<RedisConnectionInput>,
+    ) -> CallToolResult {
         if let Err((code, msg)) = input.validate() {
             return err_result(code, msg);
         }

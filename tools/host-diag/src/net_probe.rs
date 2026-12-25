@@ -2,7 +2,9 @@ use crate::models::{ProbeMode, ProbeNetworkInput};
 use chrono::{DateTime, Utc};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
+};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -71,6 +73,7 @@ impl ServerCertVerifier for CertCaptureVerifier {
         }
     }
 
+    // 显式锁定 ring 加密后端，维持零外部 C 依赖静态编译。
     #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         rustls::crypto::ring::default_provider()
@@ -79,6 +82,7 @@ impl ServerCertVerifier for CertCaptureVerifier {
     }
 }
 
+// 显式锁定 ring 加密后端，维持零外部 C 依赖静态编译。
 #[allow(deprecated)]
 fn build_tls_connector(
     trust_any: bool,
@@ -119,11 +123,19 @@ pub async fn probe_network(input: ProbeNetworkInput) -> Result<Value, (&'static 
     if target.is_empty() {
         return Err(("invalid_input", "target 不能为空".to_owned()));
     }
+    if has_control_or_whitespace(target) {
+        return Err((
+            "invalid_input",
+            "target 不能包含控制字符或空白字符".to_owned(),
+        ));
+    }
 
     match input.mode {
         ProbeMode::Dns => probe_dns(target, input.port.unwrap_or(80)).await,
         ProbeMode::Tcp => {
-            let port = input.port.ok_or(("invalid_input", "tcp 模式必须提供 port".to_owned()))?;
+            let port = input
+                .port
+                .ok_or(("invalid_input", "tcp 模式必须提供 port".to_owned()))?;
             probe_tcp(target, port).await
         }
         ProbeMode::Tls => {
@@ -153,9 +165,12 @@ async fn probe_dns(host: &str, port: u16) -> Result<Value, (&'static str, String
 
 async fn probe_tcp(host: &str, port: u16) -> Result<Value, (&'static str, String)> {
     let start = Instant::now();
-    let stream = TcpStream::connect((host, port))
-        .await
-        .map_err(|e| ("connect_failed", format!("TCP 连接 {host}:{port} 失败：{e}")))?;
+    let stream = TcpStream::connect((host, port)).await.map_err(|e| {
+        (
+            "connect_failed",
+            format!("TCP 连接 {host}:{port} 失败：{e}"),
+        )
+    })?;
     let peer = stream.peer_addr().map(|a| a.to_string()).ok();
     let elapsed_ms = start.elapsed().as_millis() as u64;
     Ok(json!({
@@ -174,9 +189,12 @@ async fn probe_tls(
     trust_any: bool,
 ) -> Result<Value, (&'static str, String)> {
     let start = Instant::now();
-    let tcp = TcpStream::connect((host, port))
-        .await
-        .map_err(|e| ("connect_failed", format!("TCP 连接 {host}:{port} 失败：{e}")))?;
+    let tcp = TcpStream::connect((host, port)).await.map_err(|e| {
+        (
+            "connect_failed",
+            format!("TCP 连接 {host}:{port} 失败：{e}"),
+        )
+    })?;
     let peer = tcp.peer_addr().map(|a| a.to_string()).ok();
 
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -224,7 +242,10 @@ fn parse_cert_summary(der: &[u8]) -> Result<Value, (&'static str, String)> {
             match name {
                 GeneralName::DNSName(dns) => sans.push((*dns).to_owned()),
                 GeneralName::IPAddress(ip_bytes) if ip_bytes.len() == 4 => {
-                    sans.push(format!("{}.{}.{}.{}", ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]));
+                    sans.push(format!(
+                        "{}.{}.{}.{}",
+                        ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]
+                    ));
                 }
                 _ => {}
             }
@@ -260,13 +281,14 @@ async fn probe_http(input: &ProbeNetworkInput) -> Result<Value, (&'static str, S
     let start = Instant::now();
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
-        .map_err(|e| ("connect_failed", format!("HTTP TCP 连接 {host}:{port} 失败：{e}")))?;
+        .map_err(|e| {
+            (
+                "connect_failed",
+                format!("HTTP TCP 连接 {host}:{port} 失败：{e}"),
+            )
+        })?;
 
-    let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
-        host.clone()
-    } else {
-        format!("{host}:{port}")
-    };
+    let host_header = format_host_header(&host, port, is_https);
     let req = format!(
         "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: remoteops-host-tool/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
@@ -309,7 +331,10 @@ async fn probe_http(input: &ProbeNetworkInput) -> Result<Value, (&'static str, S
     let mut headers = Map::new();
     for line in head_lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), Value::String(v.trim().to_owned()));
+            headers.insert(
+                k.trim().to_ascii_lowercase(),
+                Value::String(v.trim().to_owned()),
+            );
         }
     }
 
@@ -355,10 +380,36 @@ async fn read_bounded_response<S: AsyncReadExt + Unpin>(
     Ok(out)
 }
 
+fn has_control_or_whitespace(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || c.is_whitespace() || (c as u32) <= 0x1F || (c as u32) == 0x7F)
+}
+
+/// 构造 RFC 9110 规范的 HTTP `Host` 请求头（为 IPv6 字面量自动补齐 `[...]`）。
+fn format_host_header(host: &str, port: u16, is_https: bool) -> String {
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if (is_https && port == 443) || (!is_https && port == 80) {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{port}")
+    }
+}
+
 fn parse_http_url(
     url: &str,
     port_override: Option<u16>,
 ) -> Result<(bool, String, u16, String), (&'static str, String)> {
+    if has_control_or_whitespace(url) {
+        return Err((
+            "invalid_input",
+            "URL 包含非法控制字符或空白字符（已阻止 CRLF/请求走私）".to_owned(),
+        ));
+    }
+
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -370,34 +421,95 @@ fn parse_http_url(
         ));
     };
 
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    // 剥离 #fragment，避免片段标识符被发送到服务端请求行。
+    let without_fragment = rest.split_once('#').map_or(rest, |(before, _)| before);
+
+    // 同时兼容带斜杠路径（/path?a=1）与无斜杠查询串（example.com?a=1）。
+    let (authority, path_and_query) = match (without_fragment.find('/'), without_fragment.find('?'))
+    {
+        (Some(slash), Some(q)) if q < slash => (
+            &without_fragment[..q],
+            format!("/{}", &without_fragment[q..]),
+        ),
+        (Some(slash), _) => (
+            &without_fragment[..slash],
+            without_fragment[slash..].to_owned(),
+        ),
+        (None, Some(q)) => (
+            &without_fragment[..q],
+            format!("/{}", &without_fragment[q..]),
+        ),
+        (None, None) => (without_fragment, "/".to_owned()),
     };
+
     if authority.is_empty() {
         return Err(("invalid_input", "URL 缺少主机名".to_owned()));
     }
+    if authority.contains('@') {
+        return Err((
+            "invalid_input",
+            "http 探测 URL 不允许携带内联 userinfo（@）".to_owned(),
+        ));
+    }
 
-    let (host, parsed_port) = if let Some(bracket_end) = authority.strip_prefix('[').and_then(|s| s.find(']')) {
-        let h = &authority[1..1 + bracket_end];
-        let after = &authority[2 + bracket_end..];
-        let p = after
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok());
+    let (host, parsed_port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some(bracket_end) = inner.find(']') else {
+            return Err(("invalid_input", "IPv6 主机名缺少闭合 ']'".to_owned()));
+        };
+        let h = &inner[..bracket_end];
+        if h.is_empty() {
+            return Err(("invalid_input", "IPv6 主机名不能为空".to_owned()));
+        }
+        let after = &inner[bracket_end + 1..];
+        let p = if after.is_empty() {
+            None
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            let port_num = p_str
+                .parse::<u16>()
+                .map_err(|_| ("invalid_input", format!("URL 端口无效：{p_str}")))?;
+            if port_num == 0 {
+                return Err(("invalid_input", "URL 端口不能为 0".to_owned()));
+            }
+            Some(port_num)
+        } else {
+            return Err(("invalid_input", format!("无效的 IPv6 地址后缀：{after}")));
+        };
         (h.to_owned(), p)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() {
+            return Err(("invalid_input", "URL 缺少主机名".to_owned()));
+        }
+        if h.contains(':') {
+            return Err((
+                "invalid_input",
+                "IPv6 地址必须使用方括号包裹，例如 http://[::1]:8080/".to_owned(),
+            ));
+        }
         let p = p_str
             .parse::<u16>()
             .map_err(|_| ("invalid_input", format!("URL 端口无效：{p_str}")))?;
+        if p == 0 {
+            return Err(("invalid_input", "URL 端口不能为 0".to_owned()));
+        }
         (h.to_owned(), Some(p))
     } else {
         (authority.to_owned(), None)
     };
 
+    if has_control_or_whitespace(&host) || has_control_or_whitespace(&path_and_query) {
+        return Err((
+            "invalid_input",
+            "URL 主机或路径包含非法控制字符或空白字符".to_owned(),
+        ));
+    }
+
     let port = port_override
         .or(parsed_port)
         .unwrap_or(if is_https { 443 } else { 80 });
-    Ok((is_https, host, port, path.to_owned()))
+    if port == 0 {
+        return Err(("invalid_input", "port 不能为 0".to_owned()));
+    }
+    Ok((is_https, host, port, path_and_query))
 }
 
 #[cfg(test)]
@@ -406,7 +518,8 @@ mod tests {
 
     #[test]
     fn parses_http_and_https_urls() {
-        let (https, host, port, path) = parse_http_url("https://127.0.0.1:5445/health/live", None).unwrap();
+        let (https, host, port, path) =
+            parse_http_url("https://127.0.0.1:5445/health/live#section", None).unwrap();
         assert!(https);
         assert_eq!(host, "127.0.0.1");
         assert_eq!(port, 5445);
@@ -417,5 +530,40 @@ mod tests {
         assert_eq!(host2, "localhost");
         assert_eq!(port2, 80);
         assert_eq!(path2, "/");
+
+        // 无斜杠查询串与片段剥离
+        let (https3, host3, port3, path3) =
+            parse_http_url("http://example.com?a=1&b=2#frag", None).unwrap();
+        assert!(!https3);
+        assert_eq!(host3, "example.com");
+        assert_eq!(port3, 80);
+        assert_eq!(path3, "/?a=1&b=2");
+    }
+
+    #[test]
+    fn parses_ipv6_and_formats_host_header() {
+        let (https, host, port, path) = parse_http_url("http://[::1]:8080/ping", None).unwrap();
+        assert!(!https);
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8080);
+        assert_eq!(path, "/ping");
+        assert_eq!(format_host_header(&host, port, https), "[::1]:8080");
+        assert_eq!(format_host_header("::1", 80, false), "[::1]");
+        assert_eq!(format_host_header("::1", 443, true), "[::1]");
+        assert_eq!(format_host_header("example.com", 443, true), "example.com");
+        assert_eq!(
+            format_host_header("example.com", 8443, true),
+            "example.com:8443"
+        );
+    }
+
+    #[test]
+    fn rejects_crlf_control_chars_and_whitespace() {
+        assert!(parse_http_url("http://127.0.0.1/ok\r\nX-Injected: 1", None).is_err());
+        assert!(parse_http_url("http://127.0.0.1/ok\nHost: evil", None).is_err());
+        assert!(parse_http_url("http://127.0.0.1/a HTTP/1.1", None).is_err());
+        assert!(parse_http_url("http://127.0.0.1/\x00test", None).is_err());
+        assert!(parse_http_url("http://127.0.0.1/\x7ftest", None).is_err());
+        assert!(parse_http_url("http://[::1:8080/bad", None).is_err());
     }
 }

@@ -216,7 +216,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> anyhow::Result<(FrameCmd, Vec<u8>)> {
     let mut header = [0u8; FRAME_HEADER_LEN];
-    reader.read_exact(&mut header).await.context("读取帧头失败")?;
+    reader
+        .read_exact(&mut header)
+        .await
+        .context("读取帧头失败")?;
     if &header[0..4] != FRAME_MAGIC {
         bail!("非法协议魔数，连接可能不是快传节点");
     }

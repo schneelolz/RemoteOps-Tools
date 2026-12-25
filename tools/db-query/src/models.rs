@@ -1,6 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
+use zeroize::Zeroize;
 
 /// 数据库类型枚举。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -42,8 +44,8 @@ pub enum AuthMode {
     Windows,
 }
 
-/// 数据库连接公共参数（全部保存在内存，不写入磁盘或日志）。
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+/// 数据库连接公共参数（全部保存在内存，不写入磁盘或日志，释放时自动清零密码缓冲）。
+#[derive(Clone, Deserialize, JsonSchema)]
 pub struct DbConnectionInput {
     /// 数据库类型：`postgres`、`sqlserver`、`mysql` 或 `sqlite`
     pub db_type: DbType,
@@ -71,6 +73,29 @@ pub struct DbConnectionInput {
     pub trust_server_certificate: bool,
     /// 超时秒数（默认 15～30 秒，最高钳制到 240 秒）
     pub timeout_secs: Option<u64>,
+}
+
+impl Drop for DbConnectionInput {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl fmt::Debug for DbConnectionInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbConnectionInput")
+            .field("db_type", &self.db_type)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("auth_mode", &self.auth_mode)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("tls_mode", &self.tls_mode)
+            .field("trust_server_certificate", &self.trust_server_certificate)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -108,10 +133,16 @@ impl DbConnectionInput {
             return Err(("invalid_input", "host 不能为空".to_owned()));
         }
         if self.auth_mode != AuthMode::Password && self.db_type != DbType::Sqlserver {
-            return Err(("invalid_input", "仅 SQL Server 支持 Windows 认证模式".to_owned()));
+            return Err((
+                "invalid_input",
+                "仅 SQL Server 支持 Windows 认证模式".to_owned(),
+            ));
         }
         if self.auth_mode != AuthMode::WindowsIntegrated && self.username.trim().is_empty() {
-            return Err(("invalid_input", "非 Windows 集成认证模式下 username 不能为空".to_owned()));
+            return Err((
+                "invalid_input",
+                "非 Windows 集成认证模式下 username 不能为空".to_owned(),
+            ));
         }
         if self.resolved_port() == 0 {
             return Err(("invalid_input", "port 不能为 0".to_owned()));
@@ -171,6 +202,8 @@ pub struct QueryOutput {
     pub rows: Vec<Vec<Value>>,
     pub row_count: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
 }
 
 /// 写操作标准输出结构。
@@ -181,8 +214,8 @@ pub struct ExecuteOutput {
     pub rows_affected: u64,
 }
 
-/// Redis 连接公共参数（全部保存在内存，不写入磁盘或日志）。
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+/// Redis 连接公共参数（全部保存在内存，不写入磁盘或日志，释放时自动清零密码缓冲）。
+#[derive(Clone, Deserialize, JsonSchema)]
 pub struct RedisConnectionInput {
     /// Redis 主机名或 IP 地址
     pub host: String,
@@ -204,6 +237,27 @@ pub struct RedisConnectionInput {
     pub trust_server_certificate: bool,
     /// 超时秒数（默认 15 秒，最高钳制到 240 秒）
     pub timeout_secs: Option<u64>,
+}
+
+impl Drop for RedisConnectionInput {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl fmt::Debug for RedisConnectionInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedisConnectionInput")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("db", &self.db)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("tls_mode", &self.tls_mode)
+            .field("trust_server_certificate", &self.trust_server_certificate)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
 }
 
 impl RedisConnectionInput {
@@ -302,5 +356,23 @@ mod tests {
 
         input.auth_mode = AuthMode::WindowsIntegrated;
         assert!(input.validate().is_err());
+    }
+
+    #[test]
+    fn debug_redacts_passwords_and_json_deserializes() {
+        let db: DbConnectionInput = serde_json::from_str(
+            r#"{"db_type":"postgres","host":"127.0.0.1","database":"app","username":"u","password":"super_secret_db_pwd"}"#,
+        )
+        .expect("deserialize DbConnectionInput");
+        let dbg = format!("{db:?}");
+        assert!(!dbg.contains("super_secret_db_pwd"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let redis: RedisConnectionInput =
+            serde_json::from_str(r#"{"host":"127.0.0.1","password":"super_secret_redis_pwd"}"#)
+                .expect("deserialize RedisConnectionInput");
+        let rdbg = format!("{redis:?}");
+        assert!(!rdbg.contains("super_secret_redis_pwd"));
+        assert!(rdbg.contains("[REDACTED]"));
     }
 }

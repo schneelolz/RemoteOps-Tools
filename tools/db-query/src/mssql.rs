@@ -1,11 +1,13 @@
+use crate::limits::{RowAccumulator, format_blob_summary, truncate_cell_string};
 use crate::models::{
     AuthMode, DbConnectionInput, DbType, DescribeTableInput, ExecuteOutput, ListTablesInput,
     QueryOutput, QueryReadonlyInput, TlsMode,
 };
 use crate::pg::split_schema_table;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
+use futures_util::TryStreamExt;
 use serde_json::{Value, json};
-use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, Row};
+use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, Row};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
@@ -24,10 +26,7 @@ async fn connect_mssql_inner(
     cfg.database(conn.database.trim());
     match conn.auth_mode {
         AuthMode::Password => {
-            cfg.authentication(AuthMethod::sql_server(
-                conn.username.trim(),
-                &conn.password,
-            ));
+            cfg.authentication(AuthMethod::sql_server(conn.username.trim(), &conn.password));
         }
         AuthMode::WindowsIntegrated => {
             #[cfg(windows)]
@@ -75,10 +74,28 @@ async fn connect_mssql_inner(
         .map_err(|e| ("connect_failed", format!("SQL Server 认证/握手失败：{e}")))
 }
 
-pub async fn test_connection(conn: &DbConnectionInput) -> Result<Value, (&'static str, String)> {
+async fn apply_lock_timeout(client: &mut Client<Compat<TcpStream>>, timeout_secs: u64) {
+    let ms = timeout_secs.clamp(1, 240).saturating_mul(1000);
+    let _ = client.execute(format!("SET LOCK_TIMEOUT {ms}"), &[]).await;
+}
+
+fn try_get_str(row: &Row, idx: usize) -> Result<Option<String>, (&'static str, String)> {
+    row.try_get::<&str, _>(idx)
+        .map(|opt| opt.map(str::to_owned))
+        .map_err(|e| ("query_failed", format!("解析 SQL Server 列失败：{e}")))
+}
+
+pub async fn test_connection(
+    conn: &DbConnectionInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let mut client = connect_mssql(conn).await?;
+    apply_lock_timeout(&mut client, timeout_secs).await;
     let row = client
-        .query("SELECT @@VERSION AS ver, DB_NAME() AS db, SUSER_SNAME() AS usr", &[])
+        .query(
+            "SELECT @@VERSION AS ver, DB_NAME() AS db, SUSER_SNAME() AS usr",
+            &[],
+        )
         .await
         .map_err(|e| ("query_failed", format!("SQL Server 握手查询失败：{e}")))?
         .into_row()
@@ -86,19 +103,32 @@ pub async fn test_connection(conn: &DbConnectionInput) -> Result<Value, (&'stati
         .map_err(|e| ("query_failed", format!("读取 SQL Server 响应失败：{e}")))?
         .ok_or(("query_failed", "SQL Server 未返回版本信息".to_owned()))?;
 
+    let version = try_get_str(&row, 0)?.unwrap_or_default();
+    let database = try_get_str(&row, 1)?.unwrap_or_default();
+    let user = try_get_str(&row, 2)?.unwrap_or_default();
+
     Ok(json!({
         "ok": true,
         "db_type": DbType::Sqlserver,
-        "version": row.get::<&str, _>(0).unwrap_or_default(),
-        "database": row.get::<&str, _>(1).unwrap_or_default(),
-        "user": row.get::<&str, _>(2).unwrap_or_default(),
+        "version": version,
+        "database": database,
+        "user": user,
     }))
 }
 
-pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str, String)> {
+pub async fn list_tables(
+    input: &ListTablesInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let mut client = connect_mssql(&input.conn).await?;
+    apply_lock_timeout(&mut client, timeout_secs).await;
     let limit = input.limit.unwrap_or(200).clamp(1, 1000) as i32;
-    let rows = match input.schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let rows = match input
+        .schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(schema) => {
             client
                 .query(
@@ -126,16 +156,17 @@ pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str
     .await
     .map_err(|e| ("query_failed", format!("读取表列表失败：{e}")))?;
 
-    let tables: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            json!({
-                "schema": r.get::<&str, _>(0).unwrap_or_default(),
-                "name": r.get::<&str, _>(1).unwrap_or_default(),
-                "type": r.get::<&str, _>(2).unwrap_or_default(),
-            })
-        })
-        .collect();
+    let mut tables = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let schema = try_get_str(r, 0)?.unwrap_or_default();
+        let name = try_get_str(r, 1)?.unwrap_or_default();
+        let table_type = try_get_str(r, 2)?.unwrap_or_default();
+        tables.push(json!({
+            "schema": schema,
+            "name": name,
+            "type": table_type,
+        }));
+    }
     Ok(json!({
         "ok": true,
         "db_type": DbType::Sqlserver,
@@ -144,8 +175,12 @@ pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str
     }))
 }
 
-pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'static str, String)> {
+pub async fn describe_table(
+    input: &DescribeTableInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let mut client = connect_mssql(&input.conn).await?;
+    apply_lock_timeout(&mut client, timeout_secs).await;
     let (schema, table) = split_schema_table(input.schema.as_deref(), &input.table, "dbo");
     let rows = client
         .query(
@@ -168,17 +203,19 @@ pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'stat
         ));
     }
 
-    let columns: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            json!({
-                "name": r.get::<&str, _>(0).unwrap_or_default(),
-                "data_type": r.get::<&str, _>(1).unwrap_or_default(),
-                "nullable": r.get::<&str, _>(2) == Some("YES"),
-                "default": r.get::<&str, _>(3),
-            })
-        })
-        .collect();
+    let mut columns = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let name = try_get_str(r, 0)?.unwrap_or_default();
+        let data_type = try_get_str(r, 1)?.unwrap_or_default();
+        let nullable = try_get_str(r, 2)?.as_deref() == Some("YES");
+        let default_val = try_get_str(r, 3)?;
+        columns.push(json!({
+            "name": name,
+            "data_type": data_type,
+            "nullable": nullable,
+            "default": default_val,
+        }));
+    }
 
     Ok(json!({
         "ok": true,
@@ -189,46 +226,72 @@ pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'stat
     }))
 }
 
-pub async fn query_readonly(input: &QueryReadonlyInput) -> Result<QueryOutput, (&'static str, String)> {
+pub async fn query_readonly(
+    input: &QueryReadonlyInput,
+    timeout_secs: u64,
+) -> Result<QueryOutput, (&'static str, String)> {
     let mut client = connect_mssql(&input.conn).await?;
+    apply_lock_timeout(&mut client, timeout_secs).await;
     let max_rows = input.max_rows.unwrap_or(200).clamp(1, 1000);
-    let stream = client
+    let mut stream = client
         .query(input.sql.trim(), &[])
         .await
         .map_err(|e| ("query_failed", format!("SQL Server 查询失败：{e}")))?;
 
-    let all_rows = stream
-        .into_first_result()
+    let mut columns: Vec<String> = Vec::new();
+    let mut acc: Option<RowAccumulator> = None;
+
+    while let Some(item) = stream
+        .try_next()
         .await
-        .map_err(|e| ("query_failed", format!("读取 SQL Server 结果集失败：{e}")))?;
+        .map_err(|e| ("query_failed", format!("读取 SQL Server 结果集失败：{e}")))?
+    {
+        match item {
+            QueryItem::Metadata(meta) if meta.result_index() == 0 => {
+                columns = meta.columns().iter().map(|c| c.name().to_owned()).collect();
+                acc = Some(RowAccumulator::new(max_rows, &columns));
+            }
+            QueryItem::Metadata(_) => {
+                // 仅读取首个结果集
+                break;
+            }
+            QueryItem::Row(row) if row.result_index() == 0 => {
+                if acc.is_none() {
+                    columns = row.columns().iter().map(|c| c.name().to_owned()).collect();
+                    acc = Some(RowAccumulator::new(max_rows, &columns));
+                }
+                let row_vals = mssql_row_to_json(&row);
+                if let Some(a) = acc.as_mut()
+                    && !a.push_row(row_vals)
+                {
+                    break;
+                }
+            }
+            QueryItem::Row(_) => {
+                break;
+            }
+        }
+    }
 
-    let truncated = all_rows.len() > max_rows;
-    let take_count = all_rows.len().min(max_rows);
-    let columns: Vec<String> = all_rows
-        .first()
-        .map(|r| r.columns().iter().map(|c| c.name().to_owned()).collect())
-        .unwrap_or_default();
-
-    let rows: Vec<Vec<Value>> = all_rows[..take_count]
-        .iter()
-        .map(mssql_row_to_json)
-        .collect();
-
+    let acc = acc.unwrap_or_else(|| RowAccumulator::new(max_rows, &columns));
     Ok(QueryOutput {
         ok: true,
         db_type: DbType::Sqlserver,
         columns,
-        row_count: rows.len(),
-        rows,
-        truncated,
+        row_count: acc.rows.len(),
+        rows: acc.rows,
+        truncated: acc.truncated,
+        truncated_reason: acc.truncated_reason,
     })
 }
 
 pub async fn execute_sql(
     conn: &DbConnectionInput,
     sql: &str,
+    timeout_secs: u64,
 ) -> Result<ExecuteOutput, (&'static str, String)> {
     let mut client = connect_mssql(conn).await?;
+    apply_lock_timeout(&mut client, timeout_secs).await;
     let result = client
         .execute(sql.trim(), &[])
         .await
@@ -256,14 +319,10 @@ fn mssql_data_to_json(row: &Row, idx: usize, data: &ColumnData<'_>) -> Value {
         ColumnData::F32(v) => v.map_or(Value::Null, |n| json!(n)),
         ColumnData::F64(v) => v.map_or(Value::Null, |n| json!(n)),
         ColumnData::Bit(v) => v.map_or(Value::Null, Value::Bool),
-        ColumnData::String(v) => v
-            .as_ref()
-            .map_or(Value::Null, |s| Value::String(s.to_string())),
+        ColumnData::String(v) => v.as_ref().map_or(Value::Null, |s| truncate_cell_string(s)),
         ColumnData::Guid(v) => v.map_or(Value::Null, |g| Value::String(g.to_string())),
         ColumnData::Numeric(v) => v.map_or(Value::Null, |n| Value::String(n.to_string())),
-        ColumnData::Binary(v) => v
-            .as_ref()
-            .map_or(Value::Null, |b| Value::String(format!("<binary len={}>", b.len()))),
+        ColumnData::Binary(v) => v.as_ref().map_or(Value::Null, |b| format_blob_summary(b)),
         ColumnData::DateTime(_)
         | ColumnData::SmallDateTime(_)
         | ColumnData::DateTime2(_)
@@ -286,6 +345,6 @@ fn mssql_data_to_json(row: &Row, idx: usize, data: &ColumnData<'_>) -> Value {
         }
         ColumnData::Xml(v) => v
             .as_ref()
-            .map_or(Value::Null, |x| Value::String(x.to_string())),
+            .map_or(Value::Null, |x| truncate_cell_string(&x.to_string())),
     }
 }

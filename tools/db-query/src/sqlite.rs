@@ -1,13 +1,16 @@
+use crate::limits::{RowAccumulator, format_blob_summary, truncate_cell_string};
 use crate::models::{
     DbConnectionInput, DbType, DescribeTableInput, ExecuteOutput, ListTablesInput, QueryOutput,
     QueryReadonlyInput,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, InterruptHandle, OpenFlags};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SQLITE3_HEADER: &[u8] = b"SQLite format 3\0";
@@ -61,14 +64,14 @@ fn validate_sqlite_file_header(path: &Path) -> Result<(), (&'static str, String)
     Ok(())
 }
 
-fn open_sqlite_readonly(path_str: &str) -> Result<Connection, (&'static str, String)> {
+fn open_sqlite_readonly(
+    path_str: &str,
+    timeout_secs: u64,
+) -> Result<Connection, (&'static str, String)> {
     let trimmed = path_str.trim();
     let path = Path::new(trimmed);
     if !path.exists() {
-        return Err((
-            "not_found",
-            format!("SQLite 数据库文件不存在：{trimmed}"),
-        ));
+        return Err(("not_found", format!("SQLite 数据库文件不存在：{trimmed}")));
     }
     validate_sqlite_file_header(path)?;
 
@@ -78,12 +81,16 @@ fn open_sqlite_readonly(path_str: &str) -> Result<Connection, (&'static str, Str
     )
     .map_err(|e| ("connect_failed", format!("打开 SQLite 只读连接失败：{e}")))?;
 
-    let _ = conn.busy_timeout(Duration::from_secs(5));
+    let busy_secs = timeout_secs.clamp(1, 240);
+    let _ = conn.busy_timeout(Duration::from_secs(busy_secs));
     let _ = conn.pragma_update(None, "query_only", true);
     Ok(conn)
 }
 
-fn open_sqlite_readwrite(path_str: &str) -> Result<Connection, (&'static str, String)> {
+fn open_sqlite_readwrite(
+    path_str: &str,
+    timeout_secs: u64,
+) -> Result<Connection, (&'static str, String)> {
     let trimmed = path_str.trim();
     let path = Path::new(trimmed);
     if path.exists() {
@@ -98,39 +105,117 @@ fn open_sqlite_readwrite(path_str: &str) -> Result<Connection, (&'static str, St
     )
     .map_err(|e| ("connect_failed", format!("打开 SQLite 读写连接失败：{e}")))?;
 
-    let _ = conn.busy_timeout(Duration::from_secs(5));
+    let busy_secs = timeout_secs.clamp(1, 240);
+    let _ = conn.busy_timeout(Duration::from_secs(busy_secs));
     Ok(conn)
 }
 
-async fn run_blocking<F, T>(f: F) -> Result<T, (&'static str, String)>
-where
-    F: FnOnce() -> Result<T, (&'static str, String)> + Send + 'static,
-    T: Send + 'static,
-{
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| ("internal_error", format!("SQLite 工作线程异常退出：{e}")))?
+/// 当外层异步超时丢弃当前 Future 时，自动触发 `sqlite3_interrupt` 立即中止阻塞线程中的 SQLite 查询。
+struct InterruptOnDrop {
+    handle: Arc<Mutex<Option<InterruptHandle>>>,
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
 }
 
-pub async fn test_connection(conn_input: &DbConnectionInput) -> Result<Value, (&'static str, String)> {
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.store(true, Ordering::SeqCst);
+            if let Ok(guard) = self.handle.lock()
+                && let Some(h) = guard.as_ref()
+            {
+                h.interrupt();
+            }
+        }
+    }
+}
+
+fn map_sqlite_err(
+    default_code: &'static str,
+    prefix: &str,
+    err: rusqlite::Error,
+) -> (&'static str, String) {
+    if matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ref f, _) if f.code == ErrorCode::OperationInterrupted
+    ) {
+        return ("timeout", format!("{prefix}：查询已因超时被中断"));
+    }
+    (default_code, format!("{prefix}：{err}"))
+}
+
+async fn run_blocking_cancellable<F, T>(
+    db_path: String,
+    read_only: bool,
+    timeout_secs: u64,
+    f: F,
+) -> Result<T, (&'static str, String)>
+where
+    F: FnOnce(&Connection) -> Result<T, (&'static str, String)> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle_slot: Arc<Mutex<Option<InterruptHandle>>> = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut guard = InterruptOnDrop {
+        handle: Arc::clone(&handle_slot),
+        cancelled: Arc::clone(&cancelled),
+        armed: true,
+    };
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let conn = if read_only {
+            open_sqlite_readonly(&db_path, timeout_secs)?
+        } else {
+            open_sqlite_readwrite(&db_path, timeout_secs)?
+        };
+        let interrupt = conn.get_interrupt_handle();
+        {
+            let mut slot = handle_slot
+                .lock()
+                .map_err(|_| ("internal_error", "SQLite 中断锁状态异常".to_owned()))?;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(("timeout", "SQLite 操作已因超时被中断".to_owned()));
+            }
+            *slot = Some(interrupt);
+        }
+        let res = f(&conn);
+        if let Ok(mut slot) = handle_slot.lock() {
+            *slot = None;
+        }
+        res
+    })
+    .await
+    .map_err(|e| ("internal_error", format!("SQLite 工作线程异常退出：{e}")))?;
+
+    guard.armed = false;
+    outcome
+}
+
+pub async fn test_connection(
+    conn_input: &DbConnectionInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let db_path = conn_input.database.trim().to_owned();
-    run_blocking(move || {
-        let conn = open_sqlite_readonly(&db_path)?;
+    let db_path_display = db_path.clone();
+    run_blocking_cancellable(db_path, true, timeout_secs, move |conn| {
         let version: String = conn
             .query_row("SELECT sqlite_version()", [], |r| r.get(0))
-            .map_err(|e| ("query_failed", format!("SQLite 握手查询失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("query_failed", "SQLite 握手查询失败", e))?;
         Ok(json!({
             "ok": true,
             "db_type": DbType::Sqlite,
             "version": format!("SQLite {version}"),
-            "database": db_path,
+            "database": db_path_display,
             "user": "local_file",
         }))
     })
     .await
 }
 
-pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str, String)> {
+pub async fn list_tables(
+    input: &ListTablesInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let db_path = input.conn.database.trim().to_owned();
     let limit = input.limit.unwrap_or(200).clamp(1, 1000) as i64;
     let schema_filter = input
@@ -140,19 +225,18 @@ pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    run_blocking(move || {
-        if let Some(s) = &schema_filter
-            && !s.eq_ignore_ascii_case("main")
-        {
-            return Ok(json!({
-                "ok": true,
-                "db_type": DbType::Sqlite,
-                "count": 0,
-                "tables": [],
-            }));
-        }
+    if let Some(s) = &schema_filter
+        && !s.eq_ignore_ascii_case("main")
+    {
+        return Ok(json!({
+            "ok": true,
+            "db_type": DbType::Sqlite,
+            "count": 0,
+            "tables": [],
+        }));
+    }
 
-        let conn = open_sqlite_readonly(&db_path)?;
+    run_blocking_cancellable(db_path, true, timeout_secs, move |conn| {
         let mut stmt = conn
             .prepare(
                 "SELECT type, name
@@ -162,7 +246,7 @@ pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str
                  ORDER BY name
                  LIMIT ?1",
             )
-            .map_err(|e| ("query_failed", format!("准备 SQLite 表列表查询失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("query_failed", "准备 SQLite 表列表查询失败", e))?;
 
         let rows = stmt
             .query_map([limit], |r| {
@@ -170,12 +254,12 @@ pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str
                 let name: String = r.get(1)?;
                 Ok((typ, name))
             })
-            .map_err(|e| ("query_failed", format!("查询 SQLite 表列表失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("query_failed", "查询 SQLite 表列表失败", e))?;
 
         let mut tables = Vec::new();
         for item in rows {
             let (typ, name) =
-                item.map_err(|e| ("query_failed", format!("读取 SQLite 表记录失败：{e}")))?;
+                item.map_err(|e| map_sqlite_err("query_failed", "读取 SQLite 表记录失败", e))?;
             let mapped_type = if typ.eq_ignore_ascii_case("view") {
                 "VIEW"
             } else {
@@ -198,19 +282,21 @@ pub async fn list_tables(input: &ListTablesInput) -> Result<Value, (&'static str
     .await
 }
 
-pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'static str, String)> {
+pub async fn describe_table(
+    input: &DescribeTableInput,
+    timeout_secs: u64,
+) -> Result<Value, (&'static str, String)> {
     let db_path = input.conn.database.trim().to_owned();
     let table = strip_main_prefix(&input.table);
 
-    run_blocking(move || {
-        let conn = open_sqlite_readonly(&db_path)?;
+    run_blocking_cancellable(db_path, true, timeout_secs, move |conn| {
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1",
                 [&table],
                 |r| r.get(0),
             )
-            .map_err(|e| ("query_failed", format!("校验 SQLite 表存在性失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("query_failed", "校验 SQLite 表存在性失败", e))?;
 
         if exists == 0 {
             return Err(("not_found", format!("未找到表 main.{table}")));
@@ -220,7 +306,7 @@ pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'stat
         let pragma_sql = format!("PRAGMA table_info(\"{escaped}\")");
         let mut stmt = conn
             .prepare(&pragma_sql)
-            .map_err(|e| ("query_failed", format!("查询 SQLite 表结构失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("query_failed", "查询 SQLite 表结构失败", e))?;
 
         let rows = stmt
             .query_map([], |r| {
@@ -230,12 +316,12 @@ pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'stat
                 let default_val: Option<String> = r.get(4)?;
                 Ok((name, data_type, notnull, default_val))
             })
-            .map_err(|e| ("query_failed", format!("读取 SQLite 列定义失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("query_failed", "读取 SQLite 列定义失败", e))?;
 
         let mut columns = Vec::new();
         for item in rows {
             let (name, data_type, notnull, default_val) =
-                item.map_err(|e| ("query_failed", format!("解析 SQLite 列定义失败：{e}")))?;
+                item.map_err(|e| map_sqlite_err("query_failed", "解析 SQLite 列定义失败", e))?;
             columns.push(json!({
                 "name": name,
                 "data_type": if data_type.is_empty() { "ANY" } else { data_type.as_str() },
@@ -255,16 +341,18 @@ pub async fn describe_table(input: &DescribeTableInput) -> Result<Value, (&'stat
     .await
 }
 
-pub async fn query_readonly(input: &QueryReadonlyInput) -> Result<QueryOutput, (&'static str, String)> {
+pub async fn query_readonly(
+    input: &QueryReadonlyInput,
+    timeout_secs: u64,
+) -> Result<QueryOutput, (&'static str, String)> {
     let db_path = input.conn.database.trim().to_owned();
     let sql = input.sql.trim().to_owned();
     let max_rows = input.max_rows.unwrap_or(200).clamp(1, 1000);
 
-    run_blocking(move || {
-        let conn = open_sqlite_readonly(&db_path)?;
+    run_blocking_cancellable(db_path, true, timeout_secs, move |conn| {
         let mut stmt = conn
             .prepare(&sql)
-            .map_err(|e| ("query_failed", format!("SQLite SQL 编译失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("query_failed", "SQLite SQL 编译失败", e))?;
 
         let columns: Vec<String> = stmt
             .column_names()
@@ -272,38 +360,36 @@ pub async fn query_readonly(input: &QueryReadonlyInput) -> Result<QueryOutput, (
             .map(|c| c.to_owned())
             .collect();
         let col_count = columns.len();
+        let mut acc = RowAccumulator::new(max_rows, &columns);
 
         let mut rows_iter = stmt
             .query([])
-            .map_err(|e| ("query_failed", format!("SQLite 查询执行失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("query_failed", "SQLite 查询执行失败", e))?;
 
-        let mut rows = Vec::new();
-        let mut truncated = false;
         while let Some(row) = rows_iter
             .next()
-            .map_err(|e| ("query_failed", format!("读取 SQLite 行数据失败：{e}")))?
+            .map_err(|e| map_sqlite_err("query_failed", "读取 SQLite 行数据失败", e))?
         {
-            if rows.len() >= max_rows {
-                truncated = true;
-                break;
-            }
             let mut row_vals = Vec::with_capacity(col_count);
             for idx in 0..col_count {
                 let vref = row
                     .get_ref(idx)
-                    .map_err(|e| ("query_failed", format!("读取 SQLite 字段值失败：{e}")))?;
+                    .map_err(|e| map_sqlite_err("query_failed", "读取 SQLite 字段值失败", e))?;
                 row_vals.push(sqlite_value_to_json(vref));
             }
-            rows.push(row_vals);
+            if !acc.push_row(row_vals) {
+                break;
+            }
         }
 
         Ok(QueryOutput {
             ok: true,
             db_type: DbType::Sqlite,
             columns,
-            row_count: rows.len(),
-            rows,
-            truncated,
+            row_count: acc.rows.len(),
+            rows: acc.rows,
+            truncated: acc.truncated,
+            truncated_reason: acc.truncated_reason,
         })
     })
     .await
@@ -312,14 +398,14 @@ pub async fn query_readonly(input: &QueryReadonlyInput) -> Result<QueryOutput, (
 pub async fn execute_sql(
     conn_input: &DbConnectionInput,
     sql: &str,
+    timeout_secs: u64,
 ) -> Result<ExecuteOutput, (&'static str, String)> {
     let db_path = conn_input.database.trim().to_owned();
     let sql_owned = sql.trim().to_owned();
 
-    run_blocking(move || {
-        let conn = open_sqlite_readwrite(&db_path)?;
+    run_blocking_cancellable(db_path, false, timeout_secs, move |conn| {
         conn.execute_batch(&sql_owned)
-            .map_err(|e| ("execute_failed", format!("SQLite 执行失败：{e}")))?;
+            .map_err(|e| map_sqlite_err("execute_failed", "SQLite 执行失败", e))?;
         let rows_affected = conn.changes();
 
         Ok(ExecuteOutput {
@@ -347,16 +433,10 @@ fn sqlite_value_to_json(val: ValueRef<'_>) -> Value {
         ValueRef::Integer(i) => json!(i),
         ValueRef::Real(f) => json!(f),
         ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-            Ok(s) => Value::String(s.to_owned()),
-            Err(_) => {
-                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                Value::String(format!("0x{hex}"))
-            }
+            Ok(s) => truncate_cell_string(s),
+            Err(_) => format_blob_summary(bytes),
         },
-        ValueRef::Blob(bytes) => {
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            Value::String(format!("0x{hex}"))
-        }
+        ValueRef::Blob(bytes) => format_blob_summary(bytes),
     }
 }
 
@@ -365,6 +445,7 @@ mod tests {
     use super::*;
     use crate::models::{AuthMode, TlsMode};
     use std::path::PathBuf;
+    use std::time::Instant;
 
     fn temp_db_path(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
@@ -372,7 +453,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        p.push(format!("remoteops_db_tool_{name}_{nanos}.db"));
+        p.push(format!(
+            "remoteops_db_tool_{name}_{}_{nanos}.db",
+            std::process::id()
+        ));
         p
     }
 
@@ -396,67 +480,124 @@ mod tests {
         let db_path = temp_db_path("lifecycle");
         let conn = sqlite_conn(&db_path);
 
-        // 1. 写入建表与数据
+        // 1. 写入建表与数据（含大文本与大 BLOB）
         let exec_res = execute_sql(
             &conn,
-            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL);
-             INSERT INTO users (name, score) VALUES ('alice', 95.5), ('bob', 88.0);",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, raw BLOB);
+             INSERT INTO users (name, score, raw) VALUES ('alice', 95.5, zeroblob(256)), ('bob', 88.0, X'deadbeef');",
+            15,
         )
         .await
         .expect("execute_sql should succeed");
         assert_eq!(exec_res.rows_affected, 2);
 
         // 2. test_connection
-        let test_res = test_connection(&conn).await.expect("test_connection should succeed");
+        let test_res = test_connection(&conn, 15)
+            .await
+            .expect("test_connection should succeed");
         assert_eq!(test_res["ok"], true);
-        assert!(test_res["version"].as_str().unwrap_or("").starts_with("SQLite "));
+        assert!(
+            test_res["version"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("SQLite ")
+        );
 
         // 3. list_tables
-        let tables_res = list_tables(&ListTablesInput {
-            conn: conn.clone(),
-            schema: None,
-            limit: None,
-        })
+        let tables_res = list_tables(
+            &ListTablesInput {
+                conn: conn.clone(),
+                schema: None,
+                limit: None,
+            },
+            15,
+        )
         .await
         .expect("list_tables should succeed");
         assert_eq!(tables_res["count"], 1);
         assert_eq!(tables_res["tables"][0]["name"], "users");
 
         // 4. describe_table
-        let desc_res = describe_table(&DescribeTableInput {
-            conn: conn.clone(),
-            table: "users".to_owned(),
-            schema: None,
-        })
+        let desc_res = describe_table(
+            &DescribeTableInput {
+                conn: conn.clone(),
+                table: "users".to_owned(),
+                schema: None,
+            },
+            15,
+        )
         .await
         .expect("describe_table should succeed");
-        assert_eq!(desc_res["columns"].as_array().map(|a| a.len()), Some(3));
+        assert_eq!(desc_res["columns"].as_array().map(|a| a.len()), Some(4));
 
-        // 5. query_readonly（含截断测试）
-        let query_res = query_readonly(&QueryReadonlyInput {
-            conn: conn.clone(),
-            sql: "SELECT id, name, score FROM users ORDER BY id".to_owned(),
-            max_rows: Some(1),
-        })
+        // 5. query_readonly（含截断、原因与 BLOB 摘要测试）
+        let query_res = query_readonly(
+            &QueryReadonlyInput {
+                conn: conn.clone(),
+                sql: "SELECT id, name, score, raw FROM users ORDER BY id".to_owned(),
+                max_rows: Some(1),
+            },
+            15,
+        )
         .await
         .expect("query_readonly should succeed");
         assert_eq!(query_res.row_count, 1);
         assert!(query_res.truncated);
+        assert!(query_res.truncated_reason.is_some());
         assert_eq!(query_res.rows[0][1], json!("alice"));
+        let blob_summary = query_res.rows[0][3].as_str().unwrap();
+        assert!(blob_summary.starts_with("<blob len=256 hex_prefix=0x0000"));
 
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_interrupt_cancels_long_running_query_on_timeout() {
+        let db_path = temp_db_path("interrupt");
+        let conn = sqlite_conn(&db_path);
+        execute_sql(&conn, "CREATE TABLE t (x INTEGER);", 10)
+            .await
+            .expect("create table");
+
+        // 使用无限递归 CTE 构造 CPU 密集型卡死查询，验证超时触发 Drop 时能调用 sqlite3_interrupt 立即中断。
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(250),
+            query_readonly(
+                &QueryReadonlyInput {
+                    conn: conn.clone(),
+                    sql: "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT COUNT(*) FROM cnt".to_owned(),
+                    max_rows: Some(10),
+                },
+                1,
+            ),
+        )
+        .await;
+        assert!(res.is_err(), "无限递归查询应当在超时后中止");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // 稍作等待确认后台阻塞线程已因 interrupt 退出，可干净删除临时库文件。
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = std::fs::remove_file(&db_path);
     }
 
     #[tokio::test]
     async fn sqlite_rejects_sqlite2_and_missing_file() {
         let missing = temp_db_path("missing");
-        let err = test_connection(&sqlite_conn(&missing)).await.unwrap_err();
+        let err = test_connection(&sqlite_conn(&missing), 5)
+            .await
+            .unwrap_err();
         assert_eq!(err.0, "not_found");
 
         let v2_path = temp_db_path("sqlite2");
-        std::fs::write(&v2_path, b"** This file contains an SQLite 2.1 database **\0")
-            .expect("write mock v2 file");
-        let err = test_connection(&sqlite_conn(&v2_path)).await.unwrap_err();
+        std::fs::write(
+            &v2_path,
+            b"** This file contains an SQLite 2.1 database **\0",
+        )
+        .expect("write mock v2 file");
+        let err = test_connection(&sqlite_conn(&v2_path), 5)
+            .await
+            .unwrap_err();
         assert_eq!(err.0, "unsupported_version");
 
         let _ = std::fs::remove_file(&v2_path);

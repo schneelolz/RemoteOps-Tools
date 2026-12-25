@@ -49,7 +49,12 @@ struct NodeState {
 }
 
 impl NodeState {
-    async fn check_and_burn_nonce(&self, nonce: &str, expires_at: u64, now: u64) -> anyhow::Result<()> {
+    async fn check_and_burn_nonce(
+        &self,
+        nonce: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> anyhow::Result<()> {
         let mut guard = self.used_nonces.lock().await;
         guard.retain(|_, &mut exp| exp >= now);
         if guard.contains_key(nonce) {
@@ -73,15 +78,15 @@ pub fn load_or_generate_tls_config(
             .with_context(|| format!("读取私钥文件失败：{}", key_file.display()))?;
         (c, k)
     } else {
-        if let Some(parent) = cert_file.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).ok();
-            }
+        if let Some(parent) = cert_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).ok();
         }
-        if let Some(parent) = key_file.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).ok();
-            }
+        if let Some(parent) = key_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).ok();
         }
         let generated = rcgen::generate_simple_self_signed(vec![node_id.to_owned()])
             .context("生成自签名 TLS 证书失败")?;
@@ -102,6 +107,8 @@ pub fn load_or_generate_tls_config(
     let cert_pin = cert_fingerprint_hex(&cert_der);
     let cert_chain = vec![CertificateDer::from(cert_der)];
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+    // 显式锁定 ring 加密后端，以维持静态链接与零外部 C 依赖兼容。
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
@@ -158,10 +165,7 @@ async fn handle_connection(
     state: Arc<NodeState>,
 ) -> anyhow::Result<()> {
     let _ = tcp.set_nodelay(true);
-    let mut tls = acceptor
-        .accept(tcp)
-        .await
-        .context("TLS 握手失败")?;
+    let mut tls = acceptor.accept(tcp).await.context("TLS 握手失败")?;
 
     let (cmd, payload) = read_frame(&mut tls).await?;
     let result = match cmd {
@@ -169,7 +173,12 @@ async fn handle_connection(
         FrameCmd::UploadInit => handle_upload(&mut tls, &payload, &state).await,
         FrameCmd::DownloadInit => handle_download(&mut tls, &payload, &state).await,
         other => {
-            let _ = send_error(&mut tls, "unexpected_cmd", format!("不支持的首帧指令：{other:?}")).await;
+            let _ = send_error(
+                &mut tls,
+                "unexpected_cmd",
+                format!("不支持的首帧指令：{other:?}"),
+            )
+            .await;
             Ok(())
         }
     };
@@ -242,10 +251,10 @@ async fn handle_upload(
         .check_and_burn_nonce(&ticket.nonce, ticket.expires_at, now)
         .await?;
 
-    if let Some(declared) = req.total_size {
-        if declared > ticket.max_bytes {
-            bail!("文件大小超过门票上限：{} > {}", declared, ticket.max_bytes);
-        }
+    if let Some(declared) = req.total_size
+        && declared > ticket.max_bytes
+    {
+        bail!("文件大小超过门票上限：{} > {}", declared, ticket.max_bytes);
     }
     let chunk_size = req.chunk_size.clamp(64 * 1024, 8 * 1024 * 1024);
     state
@@ -297,7 +306,10 @@ async fn handle_upload(
                 };
                 total_bytes += data.len() as u64;
                 if total_bytes > ticket.max_bytes {
-                    let msg = format!("上传实际字节数超过门票上限：{} > {}", total_bytes, ticket.max_bytes);
+                    let msg = format!(
+                        "上传实际字节数超过门票上限：{} > {}",
+                        total_bytes, ticket.max_bytes
+                    );
                     state.pool.fail_upload(&ticket.file_id, msg.clone()).await;
                     bail!(msg);
                 }
@@ -395,7 +407,11 @@ async fn handle_download(
     while let Some((index, bytes)) = state.pool.pop_chunk(&ticket.file_id).await? {
         total_bytes += bytes.len() as u64;
         if total_bytes > ticket.max_bytes {
-            bail!("下载字节数超过门票上限：{} > {}", total_bytes, ticket.max_bytes);
+            bail!(
+                "下载字节数超过门票上限：{} > {}",
+                total_bytes,
+                ticket.max_bytes
+            );
         }
         hasher.update(&bytes);
         let frame = encode_chunk(index, &bytes);

@@ -146,11 +146,15 @@ mod tests {
         let p = sample_payload(TicketOp::Upload, 2000);
         let token = sign_ticket("super-secret", &p).unwrap();
         assert!(verify_ticket("super-secret", "node-01", TicketOp::Upload, &token, 2001).is_err());
-        assert!(verify_ticket("super-secret", "node-01", TicketOp::Download, &token, 1500).is_err());
+        assert!(
+            verify_ticket("super-secret", "node-01", TicketOp::Download, &token, 1500).is_err()
+        );
         assert!(verify_ticket("other-secret", "node-01", TicketOp::Upload, &token, 1500).is_err());
         assert!(verify_ticket("super-secret", "node-02", TicketOp::Upload, &token, 1500).is_err());
         let tampered = format!("{token}00");
-        assert!(verify_ticket("super-secret", "node-01", TicketOp::Upload, &tampered, 1500).is_err());
+        assert!(
+            verify_ticket("super-secret", "node-01", TicketOp::Upload, &tampered, 1500).is_err()
+        );
     }
 
     #[test]

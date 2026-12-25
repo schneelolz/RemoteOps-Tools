@@ -4,7 +4,7 @@
 //! 客户端仅接受叶证书 DER 字节 SHA-256 指纹与登记值完全一致的服务端。
 
 use crate::{bytes_to_hex, hex_to_bytes};
-use anyhow::{bail};
+use anyhow::bail;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
@@ -107,6 +107,8 @@ pub fn build_pinned_client_config(cert_pin: &str) -> anyhow::Result<Arc<ClientCo
     let expected: [u8; 32] = bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("证书指纹长度不是 32 字节"))?;
+    // 显式锁定 ring 加密后端，以维持静态链接与零外部 C 依赖兼容。
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedCertVerifier {
         expected_sha256: expected,

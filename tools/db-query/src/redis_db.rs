@@ -1,9 +1,23 @@
+use crate::limits::{
+    MAX_CELL_TEXT_BYTES, bytes_to_hex, estimate_json_bytes, format_blob_summary,
+    truncate_cell_string, truncate_utf8_text,
+};
 use crate::models::{
     RedisConnectionInput, RedisExecInput, RedisGetValueInput, RedisScanKeysInput, TlsMode,
 };
 use redis::aio::MultiplexedConnection;
-use redis::{Client, ConnectionAddr, ConnectionInfo, ProtocolVersion, RedisConnectionInfo, TlsMode as RedisTlsMode, Value as RedisVal};
+use redis::{
+    Client, ConnectionAddr, ConnectionInfo, ProtocolVersion, RedisConnectionInfo,
+    TlsMode as RedisTlsMode, Value as RedisVal,
+};
 use serde_json::{Map, Value, json};
+
+/// `redis_get_value` 单 String 键直接读取上限（64 KiB），超过则仅 `GETRANGE 0 65535`。
+const MAX_REDIS_STRING_BYTES: usize = 64 * 1024;
+/// `redis_exec` 数组/集合/映射返回最大条数上限。
+const MAX_REDIS_EXEC_ARRAY_ITEMS: usize = 500;
+/// `redis_exec` 返回体总 JSON 字节软上限（256 KiB）。
+const MAX_REDIS_EXEC_PAYLOAD_BYTES: usize = 256 * 1024;
 
 fn build_connection_info(conn: &RedisConnectionInput, use_tls: bool) -> ConnectionInfo {
     let addr = if use_tls {
@@ -215,26 +229,39 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
         .await
         .unwrap_or(-2);
 
+    let mut budget = RedisBudget::new(MAX_REDIS_EXEC_ARRAY_ITEMS, MAX_REDIS_EXEC_PAYLOAD_BYTES);
+
     let (value, truncated) = match key_type.as_str() {
         "string" => {
-            let raw: RedisVal = redis::cmd("GET")
+            let total_len: usize = redis::cmd("STRLEN")
                 .arg(key)
                 .query_async(&mut con)
                 .await
-                .map_err(|e| ("query_failed", format!("读取 String 值失败：{e}")))?;
-            let text = redis_value_to_lossy_string(&raw);
-            if text.len() > 65_536 {
-                let mut end = 65_536;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                (Value::String(format!("{}...(truncated)", &text[..end])), true)
+                .map_err(|e| ("query_failed", format!("获取 String 长度失败：{e}")))?;
+            if total_len > MAX_REDIS_STRING_BYTES {
+                let raw: RedisVal = redis::cmd("GETRANGE")
+                    .arg(key)
+                    .arg(0)
+                    .arg((MAX_REDIS_STRING_BYTES - 1) as isize)
+                    .query_async(&mut con)
+                    .await
+                    .map_err(|e| ("query_failed", format!("分片读取 String 值失败：{e}")))?;
+                (format_redis_range_preview(&raw, total_len), true)
             } else {
-                (Value::String(text), false)
+                let raw: RedisVal = redis::cmd("GET")
+                    .arg(key)
+                    .query_async(&mut con)
+                    .await
+                    .map_err(|e| ("query_failed", format!("读取 String 值失败：{e}")))?;
+                (format_redis_full_string(&raw), false)
             }
         }
         "list" => {
-            let total: usize = redis::cmd("LLEN").arg(key).query_async(&mut con).await.unwrap_or(0);
+            let total: usize = redis::cmd("LLEN")
+                .arg(key)
+                .query_async(&mut con)
+                .await
+                .unwrap_or(0);
             let items: Vec<RedisVal> = redis::cmd("LRANGE")
                 .arg(key)
                 .arg(0)
@@ -242,11 +269,21 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
                 .query_async(&mut con)
                 .await
                 .map_err(|e| ("query_failed", format!("读取 List 失败：{e}")))?;
-            let arr: Vec<Value> = items.iter().map(redis_value_to_json).collect();
-            (json!({ "total_len": total, "items": arr }), total > max_items)
+            let arr: Vec<Value> = items
+                .iter()
+                .map(|v| redis_value_to_json_bounded(v, &mut budget))
+                .collect();
+            (
+                json!({ "total_len": total, "items": arr }),
+                total > max_items || budget.truncated,
+            )
         }
         "set" => {
-            let total: usize = redis::cmd("SCARD").arg(key).query_async(&mut con).await.unwrap_or(0);
+            let total: usize = redis::cmd("SCARD")
+                .arg(key)
+                .query_async(&mut con)
+                .await
+                .unwrap_or(0);
             let (_, items): (u64, Vec<RedisVal>) = redis::cmd("SSCAN")
                 .arg(key)
                 .arg(0)
@@ -256,11 +293,22 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
                 .await
                 .map_err(|e| ("query_failed", format!("读取 Set 失败：{e}")))?;
             let truncated = total > items.len() || items.len() > max_items;
-            let arr: Vec<Value> = items.into_iter().take(max_items).map(|v| redis_value_to_json(&v)).collect();
-            (json!({ "total_len": total, "items": arr }), truncated)
+            let arr: Vec<Value> = items
+                .into_iter()
+                .take(max_items)
+                .map(|v| redis_value_to_json_bounded(&v, &mut budget))
+                .collect();
+            (
+                json!({ "total_len": total, "items": arr }),
+                truncated || budget.truncated,
+            )
         }
         "zset" => {
-            let total: usize = redis::cmd("ZCARD").arg(key).query_async(&mut con).await.unwrap_or(0);
+            let total: usize = redis::cmd("ZCARD")
+                .arg(key)
+                .query_async(&mut con)
+                .await
+                .unwrap_or(0);
             let items: Vec<RedisVal> = redis::cmd("ZRANGE")
                 .arg(key)
                 .arg(0)
@@ -273,15 +321,22 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
             for chunk in items.chunks(2) {
                 if chunk.len() == 2 {
                     pairs.push(json!({
-                        "member": redis_value_to_json(&chunk[0]),
-                        "score": redis_value_to_json(&chunk[1]),
+                        "member": redis_value_to_json_bounded(&chunk[0], &mut budget),
+                        "score": redis_value_to_json_bounded(&chunk[1], &mut budget),
                     }));
                 }
             }
-            (json!({ "total_len": total, "items": pairs }), total > max_items)
+            (
+                json!({ "total_len": total, "items": pairs }),
+                total > max_items || budget.truncated,
+            )
         }
         "hash" => {
-            let total: usize = redis::cmd("HLEN").arg(key).query_async(&mut con).await.unwrap_or(0);
+            let total: usize = redis::cmd("HLEN")
+                .arg(key)
+                .query_async(&mut con)
+                .await
+                .unwrap_or(0);
             let (_, raw_pairs): (u64, Vec<RedisVal>) = redis::cmd("HSCAN")
                 .arg(key)
                 .arg(0)
@@ -294,13 +349,19 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
             for chunk in raw_pairs.chunks(2) {
                 if chunk.len() == 2 && obj.len() < max_items {
                     obj.insert(
-                        redis_value_to_lossy_string(&chunk[0]),
-                        redis_value_to_json(&chunk[1]),
+                        truncate_utf8_text(
+                            &redis_value_to_lossy_string(&chunk[0]),
+                            MAX_CELL_TEXT_BYTES,
+                        ),
+                        redis_value_to_json_bounded(&chunk[1], &mut budget),
                     );
                 }
             }
-            let truncated = total > obj.len();
-            (json!({ "total_len": total, "entries": Value::Object(obj) }), truncated)
+            let truncated = total > obj.len() || budget.truncated;
+            (
+                json!({ "total_len": total, "entries": Value::Object(obj) }),
+                truncated,
+            )
         }
         other => (
             json!({ "note": format!("暂未针对 {other} 类型做专用展开，可改用 redis_exec 执行对应命令") }),
@@ -335,19 +396,104 @@ pub async fn exec_command(input: &RedisExecInput) -> Result<Value, (&'static str
         .await
         .map_err(|e| ("execute_failed", format!("Redis 命令执行失败：{e}")))?;
 
-    Ok(json!({
-        "ok": true,
-        "db_type": "redis",
-        "db": input.conn.resolved_db(),
-        "command": cmd_name.to_ascii_uppercase(),
-        "result": redis_value_to_json(&raw),
-    }))
+    let mut budget = RedisBudget::new(MAX_REDIS_EXEC_ARRAY_ITEMS, MAX_REDIS_EXEC_PAYLOAD_BYTES);
+    let result = redis_value_to_json_bounded(&raw, &mut budget);
+
+    let mut out = Map::new();
+    out.insert("ok".to_owned(), Value::Bool(true));
+    out.insert("db_type".to_owned(), Value::String("redis".to_owned()));
+    out.insert("db".to_owned(), json!(input.conn.resolved_db()));
+    out.insert(
+        "command".to_owned(),
+        Value::String(cmd_name.to_ascii_uppercase()),
+    );
+    out.insert("truncated".to_owned(), Value::Bool(budget.truncated));
+    if let Some(reason) = budget.truncated_reason {
+        out.insert("truncated_reason".to_owned(), Value::String(reason));
+    }
+    out.insert("result".to_owned(), result);
+    Ok(Value::Object(out))
 }
 
 fn extract_info_field(info: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}:");
     info.lines()
         .find_map(|line| line.trim().strip_prefix(&prefix).map(|v| v.to_owned()))
+}
+
+fn format_redis_full_string(val: &RedisVal) -> Value {
+    match val {
+        RedisVal::BulkString(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => Value::String(s.to_owned()),
+            Err(_) => format_blob_summary(bytes),
+        },
+        _ => Value::String(redis_value_to_lossy_string(val)),
+    }
+}
+
+/// 将 `GETRANGE 0 65535` 取回的截断前缀安全转换为文本或二进制摘要（兼容多字节 UTF-8 被截断在末尾的情况）。
+fn format_redis_range_preview(val: &RedisVal, total_len: usize) -> Value {
+    match val {
+        RedisVal::BulkString(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => Value::String(format!("{s}...(truncated, total_bytes={total_len})")),
+            Err(err) if err.error_len().is_none() => {
+                // 仅末尾出现因字节范围切分导致的半个多字节 UTF-8 字符
+                let valid = std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default();
+                Value::String(format!("{valid}...(truncated, total_bytes={total_len})"))
+            }
+            Err(_) => {
+                let prefix_len = 32.min(bytes.len());
+                Value::String(format!(
+                    "<blob len={total_len} hex_prefix=0x{}...>",
+                    bytes_to_hex(&bytes[..prefix_len])
+                ))
+            }
+        },
+        _ => Value::String(format!(
+            "{}...(truncated, total_bytes={total_len})",
+            truncate_utf8_text(&redis_value_to_lossy_string(val), MAX_REDIS_STRING_BYTES)
+        )),
+    }
+}
+
+struct RedisBudget {
+    max_items: usize,
+    max_payload_bytes: usize,
+    used_bytes: usize,
+    truncated: bool,
+    truncated_reason: Option<String>,
+}
+
+impl RedisBudget {
+    fn new(max_items: usize, max_payload_bytes: usize) -> Self {
+        Self {
+            max_items,
+            max_payload_bytes,
+            used_bytes: 0,
+            truncated: false,
+            truncated_reason: None,
+        }
+    }
+
+    fn mark_truncated(&mut self, reason: String) {
+        self.truncated = true;
+        if self.truncated_reason.is_none() {
+            self.truncated_reason = Some(reason);
+        }
+    }
+
+    fn consume_value(&mut self, val: &Value) -> bool {
+        let sz = estimate_json_bytes(val) + 1;
+        if self.used_bytes + sz > self.max_payload_bytes {
+            self.mark_truncated(format!(
+                "Redis 返回体积超过 {} KiB 上限，已截断",
+                self.max_payload_bytes / 1024
+            ));
+            return false;
+        }
+        self.used_bytes += sz;
+        true
+    }
 }
 
 fn redis_value_to_lossy_string(val: &RedisVal) -> String {
@@ -358,18 +504,18 @@ fn redis_value_to_lossy_string(val: &RedisVal) -> String {
         RedisVal::Boolean(b) => b.to_string(),
         RedisVal::SimpleString(s) | RedisVal::VerbatimString { text: s, .. } => s.clone(),
         RedisVal::Okay => "OK".to_owned(),
-        RedisVal::BulkString(bytes) => match String::from_utf8(bytes.clone()) {
-            Ok(s) => s,
-            Err(_) => {
-                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                format!("0x{hex}")
-            }
+        RedisVal::BulkString(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => format_blob_summary(bytes)
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         },
         other => format!("{other:?}"),
     }
 }
 
-fn redis_value_to_json(val: &RedisVal) -> Value {
+fn redis_value_to_json_bounded(val: &RedisVal, budget: &mut RedisBudget) -> Value {
     match val {
         RedisVal::Nil => Value::Null,
         RedisVal::Int(i) => json!(i),
@@ -377,27 +523,68 @@ fn redis_value_to_json(val: &RedisVal) -> Value {
         RedisVal::Boolean(b) => json!(b),
         RedisVal::Okay => Value::String("OK".to_owned()),
         RedisVal::SimpleString(s) | RedisVal::VerbatimString { text: s, .. } => {
-            Value::String(s.clone())
-        }
-        RedisVal::BulkString(bytes) => match String::from_utf8(bytes.clone()) {
-            Ok(s) => Value::String(s),
-            Err(_) => {
-                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                Value::String(format!("0x{hex}"))
+            if s.len() > MAX_CELL_TEXT_BYTES {
+                budget.mark_truncated("单值文本超过 8 KiB 上限，已截断".to_owned());
             }
+            truncate_cell_string(s)
+        }
+        RedisVal::BulkString(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => {
+                if s.len() > MAX_CELL_TEXT_BYTES {
+                    budget.mark_truncated("单值文本超过 8 KiB 上限，已截断".to_owned());
+                }
+                truncate_cell_string(s)
+            }
+            Err(_) => format_blob_summary(bytes),
         },
         RedisVal::Array(items) | RedisVal::Set(items) | RedisVal::Push { data: items, .. } => {
-            Value::Array(items.iter().map(redis_value_to_json).collect())
+            let mut out = Vec::with_capacity(items.len().min(budget.max_items));
+            for item in items {
+                if out.len() >= budget.max_items {
+                    budget.mark_truncated(format!(
+                        "数组/集合元素数超过 {} 条上限，已截断",
+                        budget.max_items
+                    ));
+                    break;
+                }
+                let converted = redis_value_to_json_bounded(item, budget);
+                if !out.is_empty() && !budget.consume_value(&converted) {
+                    break;
+                }
+                if out.is_empty() {
+                    budget.used_bytes += estimate_json_bytes(&converted) + 1;
+                }
+                out.push(converted);
+            }
+            Value::Array(out)
         }
         RedisVal::Map(pairs) => {
             let mut obj = Map::new();
             for (k, v) in pairs {
-                obj.insert(redis_value_to_lossy_string(k), redis_value_to_json(v));
+                if obj.len() >= budget.max_items {
+                    budget.mark_truncated(format!(
+                        "映射条目数超过 {} 条上限，已截断",
+                        budget.max_items
+                    ));
+                    break;
+                }
+                let key = truncate_utf8_text(&redis_value_to_lossy_string(k), MAX_CELL_TEXT_BYTES);
+                let val_json = redis_value_to_json_bounded(v, budget);
+                let entry_bytes = key.len() + 3 + estimate_json_bytes(&val_json) + 1;
+                if !obj.is_empty() && budget.used_bytes + entry_bytes > budget.max_payload_bytes {
+                    budget.mark_truncated(format!(
+                        "Redis 返回体积超过 {} KiB 上限，已截断",
+                        budget.max_payload_bytes / 1024
+                    ));
+                    break;
+                }
+                budget.used_bytes += entry_bytes;
+                obj.insert(key, val_json);
             }
             Value::Object(obj)
         }
-        RedisVal::Attribute { data, .. } => redis_value_to_json(data),
-        RedisVal::BigNumber(bn) => Value::String(format!("{bn:?}")),
+        RedisVal::Attribute { data, .. } => redis_value_to_json_bounded(data, budget),
+        RedisVal::BigNumber(bn) => truncate_cell_string(&format!("{bn:?}")),
         RedisVal::ServerError(err) => json!({ "server_error": format!("{err:?}") }),
     }
 }
@@ -425,5 +612,41 @@ mod tests {
 
         input.host = "   ".to_owned();
         assert!(input.validate().is_err());
+    }
+
+    #[test]
+    fn redis_range_preview_handles_mid_utf8_and_binary() {
+        // 汉字 "中" 为 3 字节 (E4 B8 AD)，只取前 4 字节会在第二个字中间断开
+        let mut sliced = "中文".as_bytes()[..4].to_vec();
+        let val = format_redis_range_preview(&RedisVal::BulkString(sliced.clone()), 100_000);
+        let text = val.as_str().unwrap();
+        assert!(text.starts_with("中...(truncated, total_bytes=100000)"));
+
+        // 纯二进制返回 blob 摘要
+        sliced.extend_from_slice(&[0xff, 0xfe, 0x00, 0x01]);
+        let bin = format_redis_range_preview(&RedisVal::BulkString(sliced), 200_000);
+        assert!(
+            bin.as_str()
+                .unwrap()
+                .starts_with("<blob len=200000 hex_prefix=0x")
+        );
+    }
+
+    #[test]
+    fn redis_exec_budget_caps_array_items_and_payload_bytes() {
+        let items: Vec<RedisVal> = (0..600).map(RedisVal::Int).collect();
+        let mut budget = RedisBudget::new(MAX_REDIS_EXEC_ARRAY_ITEMS, MAX_REDIS_EXEC_PAYLOAD_BYTES);
+        let json_val = redis_value_to_json_bounded(&RedisVal::Array(items), &mut budget);
+        assert!(budget.truncated);
+        assert_eq!(json_val.as_array().unwrap().len(), 500);
+
+        let huge_items: Vec<RedisVal> = (0..100)
+            .map(|_| RedisVal::SimpleString("x".repeat(4000)))
+            .collect();
+        let mut small_budget = RedisBudget::new(500, 16 * 1024);
+        let json_val2 =
+            redis_value_to_json_bounded(&RedisVal::Array(huge_items), &mut small_budget);
+        assert!(small_budget.truncated);
+        assert!(json_val2.as_array().unwrap().len() < 10);
     }
 }

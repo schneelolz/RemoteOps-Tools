@@ -32,9 +32,8 @@ async fn main() -> anyhow::Result<()> {
     let cert_file = PathBuf::from(
         get_arg(&args, "--cert-file").unwrap_or_else(|| "./node-cert.der".to_owned()),
     );
-    let key_file = PathBuf::from(
-        get_arg(&args, "--key-file").unwrap_or_else(|| "./node-key.der".to_owned()),
-    );
+    let key_file =
+        PathBuf::from(get_arg(&args, "--key-file").unwrap_or_else(|| "./node-key.der".to_owned()));
     let spill_dir = PathBuf::from(get_arg(&args, "--spill-dir").unwrap_or_else(|| {
         std::env::temp_dir()
             .join("remoteops-transfer-cache")
@@ -46,8 +45,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(DEFAULT_MAX_FILE_MEM_BYTES / (1024 * 1024))
         * 1024
         * 1024;
-    let max_global_mem_bytes =
-        parse_mb(&args, "--max-global-mem-mb")?.unwrap_or(256) * 1024 * 1024;
+    let max_global_mem_bytes = parse_mb(&args, "--max-global-mem-mb")?.unwrap_or(256) * 1024 * 1024;
     let max_disk_bytes = parse_mb(&args, "--max-disk-mb")?
         .unwrap_or(DEFAULT_MAX_DISK_BYTES / (1024 * 1024))
         * 1024
@@ -59,7 +57,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("监听地址失败：{listen}"))?;
 
-    println!("remoteops-transfer-node {} 已启动", env!("CARGO_PKG_VERSION"));
+    println!(
+        "remoteops-transfer-node {} 已启动",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("  node_id   : {node_id}");
     println!("  listen    : {listen}");
     println!("  cert_pin  : {cert_pin}");
@@ -101,10 +102,11 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
 
 fn parse_u64(args: &[String], flag: &str) -> anyhow::Result<Option<u64>> {
     match get_arg(args, flag) {
-        Some(v) => Ok(Some(
-            v.parse::<u64>()
-                .with_context(|| format!("参数 {flag} 必须是正整数，当前：{v}"))?,
-        )),
+        Some(v) => {
+            Ok(Some(v.parse::<u64>().with_context(|| {
+                format!("参数 {flag} 必须是正整数，当前：{v}")
+            })?))
+        }
         None => Ok(None),
     }
 }

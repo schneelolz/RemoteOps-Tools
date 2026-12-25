@@ -133,7 +133,12 @@ impl FastTransferServer {
     ) -> CallToolResult {
         let res = (|| -> anyhow::Result<_> {
             let reg = NodeRegistry::load_from_path(&input.registry_path)?;
-            let node = match input.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let node = match input
+                .node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(id) => reg
                     .find_enabled(id)
                     .ok_or_else(|| anyhow::anyhow!("未找到已启用的节点：{id}"))?,

@@ -5,11 +5,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 use sysinfo::{ProcessesToUpdate, System};
+use tool_common::sanitize_command_line;
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
     RmStartSession,
 };
+
+const MAX_RM_RETRIES: usize = 4;
 
 pub async fn inspect_processes(
     input: InspectProcessesInput,
@@ -65,12 +68,13 @@ fn list_processes_sync(input: &InspectProcessesInput) -> Result<Value, (&'static
             {
                 return None;
             }
-            let cmd = p
+            let raw_cmd = p
                 .cmd()
                 .iter()
                 .map(|s| s.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(" ");
+            let cmd = sanitize_command_line(&raw_cmd);
             Some((
                 pid_u32,
                 p.parent().map(|pp| pp.as_u32()),
@@ -138,7 +142,10 @@ fn find_locking_processes(path_str: &str) -> Result<Value, (&'static str, String
         let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
         let rc = RmStartSession(&mut session_handle, 0, session_key.as_mut_ptr());
         if rc != ERROR_SUCCESS {
-            return Err(("win32_error", format!("启动 Restart Manager 会话失败：错误码 {rc}")));
+            return Err((
+                "win32_error",
+                format!("启动 Restart Manager 会话失败：错误码 {rc}"),
+            ));
         }
 
         let res = (|| {
@@ -167,7 +174,10 @@ fn find_locking_processes(path_str: &str) -> Result<Value, (&'static str, String
                 &mut reboot_reasons,
             );
             if list_rc != ERROR_SUCCESS && list_rc != ERROR_MORE_DATA {
-                return Err(("win32_error", format!("查询文件占用进程失败：错误码 {list_rc}")));
+                return Err((
+                    "win32_error",
+                    format!("查询文件占用进程失败：错误码 {list_rc}"),
+                ));
             }
             if needed == 0 {
                 return Ok(json!({
@@ -178,24 +188,44 @@ fn find_locking_processes(path_str: &str) -> Result<Value, (&'static str, String
                 }));
             }
 
-            let mut infos = vec![std::mem::zeroed::<RM_PROCESS_INFO>(); needed as usize];
-            count = needed;
-            let list_rc2 = RmGetList(
-                session_handle,
-                &mut needed,
-                &mut count,
-                infos.as_mut_ptr(),
-                &mut reboot_reasons,
-            );
-            if list_rc2 != ERROR_SUCCESS {
-                return Err(("win32_error", format!("读取文件占用进程列表失败：错误码 {list_rc2}")));
+            let mut infos: Vec<RM_PROCESS_INFO> = Vec::new();
+            let mut fetched = false;
+            let mut last_rc = ERROR_MORE_DATA;
+            for _ in 0..MAX_RM_RETRIES {
+                let alloc_len = (needed as usize).max(1);
+                infos = vec![std::mem::zeroed::<RM_PROCESS_INFO>(); alloc_len];
+                count = u32::try_from(infos.len()).unwrap_or(u32::MAX);
+                last_rc = RmGetList(
+                    session_handle,
+                    &mut needed,
+                    &mut count,
+                    infos.as_mut_ptr(),
+                    &mut reboot_reasons,
+                );
+                if last_rc == ERROR_SUCCESS {
+                    fetched = true;
+                    break;
+                }
+                if last_rc != ERROR_MORE_DATA {
+                    return Err((
+                        "win32_error",
+                        format!("读取文件占用进程列表失败：错误码 {last_rc}"),
+                    ));
+                }
+            }
+            if !fetched {
+                return Err((
+                    "win32_error",
+                    format!("读取文件占用进程列表重试后仍空间不足：错误码 {last_rc}"),
+                ));
             }
 
             let mut sys = System::new();
             sys.refresh_processes(ProcessesToUpdate::All, true);
 
-            let mut locking = Vec::with_capacity(count as usize);
-            for info in infos.iter().take(count as usize) {
+            let safe_count = (count as usize).min(infos.len());
+            let mut locking = Vec::with_capacity(safe_count);
+            for info in infos.iter().take(safe_count) {
                 let pid = info.Process.dwProcessId;
                 let app_name = utf16_slice_to_string(&info.strAppName);
                 let svc_short = utf16_slice_to_string(&info.strServiceShortName);

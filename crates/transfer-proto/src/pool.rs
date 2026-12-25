@@ -458,9 +458,15 @@ mod tests {
         pool.create_upload("spill1".into(), "big.bin".into(), Some(12), 4)
             .await
             .unwrap();
-        pool.push_chunk("spill1", 0, b"aaaa".to_vec()).await.unwrap();
-        pool.push_chunk("spill1", 1, b"bbbb".to_vec()).await.unwrap();
-        pool.push_chunk("spill1", 2, b"cccc".to_vec()).await.unwrap();
+        pool.push_chunk("spill1", 0, b"aaaa".to_vec())
+            .await
+            .unwrap();
+        pool.push_chunk("spill1", 1, b"bbbb".to_vec())
+            .await
+            .unwrap();
+        pool.push_chunk("spill1", 2, b"cccc".to_vec())
+            .await
+            .unwrap();
         pool.finish_upload("spill1", "xyz".into()).await.unwrap();
 
         let st = pool.stats().await;

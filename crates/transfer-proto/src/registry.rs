@@ -46,18 +46,17 @@ impl NodeEntry {
     pub fn resolve_master_key(&self) -> anyhow::Result<String> {
         if let Some(env_name) = &self.master_key_env {
             let env_name = env_name.trim();
-            if !env_name.is_empty() {
-                if let Ok(val) = std::env::var(env_name) {
-                    if !val.trim().is_empty() {
-                        return Ok(val);
-                    }
-                }
+            if !env_name.is_empty()
+                && let Ok(val) = std::env::var(env_name)
+                && !val.trim().is_empty()
+            {
+                return Ok(val);
             }
         }
-        if let Some(key) = &self.master_key {
-            if !key.trim().is_empty() {
-                return Ok(key.clone());
-            }
+        if let Some(key) = &self.master_key
+            && !key.trim().is_empty()
+        {
+            return Ok(key.clone());
         }
         bail!(
             "节点 '{}' 未配置可用的 master_key 或环境变量 {:?}",

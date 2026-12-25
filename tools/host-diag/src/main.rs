@@ -33,7 +33,10 @@ impl HostDiagServer {
         name = "host_summary",
         description = "一次性采集本机系统体检摘要：OS 版本、开机时长、CPU 核数与使用率、内存占用、各磁盘分区剩余空间及网卡 IP。"
     )]
-    async fn host_summary(&self, Parameters(input): Parameters<HostSummaryInput>) -> CallToolResult {
+    async fn host_summary(
+        &self,
+        Parameters(input): Parameters<HostSummaryInput>,
+    ) -> CallToolResult {
         let timeout = clamp_timeout_secs(input.timeout_secs, 15);
         match run_with_timeout(timeout, sys_info::host_summary(input)).await {
             Ok(v) => ok_json(&v),

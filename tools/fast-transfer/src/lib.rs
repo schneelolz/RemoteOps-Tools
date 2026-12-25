@@ -303,7 +303,9 @@ pub async fn upload_local_file(
 
     let (cmd, body) = read_frame(&mut tls).await?;
     let ack: UploadInitAck = match cmd {
-        FrameCmd::UploadInitAck => serde_json::from_slice(&body).context("解析上传初始化响应失败")?,
+        FrameCmd::UploadInitAck => {
+            serde_json::from_slice(&body).context("解析上传初始化响应失败")?
+        }
         FrameCmd::Error => return Err(parse_node_error(&body)),
         other => bail!("上传初始化收到意外响应：{other:?}"),
     };
@@ -341,7 +343,9 @@ pub async fn upload_local_file(
 
     let (cmd, body) = read_frame(&mut tls).await?;
     let finish_ack: UploadFinishAck = match cmd {
-        FrameCmd::UploadFinishAck => serde_json::from_slice(&body).context("解析上传完成响应失败")?,
+        FrameCmd::UploadFinishAck => {
+            serde_json::from_slice(&body).context("解析上传完成响应失败")?
+        }
         FrameCmd::Error => return Err(parse_node_error(&body)),
         other => bail!("上传结束收到意外响应：{other:?}"),
     };
@@ -366,12 +370,12 @@ pub async fn download_remote_file(
 ) -> anyhow::Result<DownloadResult> {
     let start = Instant::now();
     let out_path = output_path.as_ref();
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("创建输出目录失败：{}", parent.display()))?;
-        }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("创建输出目录失败：{}", parent.display()))?;
     }
     let part_path = out_path.with_extension(format!(
         "{}.part",
@@ -393,7 +397,9 @@ pub async fn download_remote_file(
 
     let (cmd, body) = read_frame(&mut tls).await?;
     let init: DownloadInitAck = match cmd {
-        FrameCmd::DownloadInitAck => serde_json::from_slice(&body).context("解析下载初始化响应失败")?,
+        FrameCmd::DownloadInitAck => {
+            serde_json::from_slice(&body).context("解析下载初始化响应失败")?
+        }
         FrameCmd::Error => return Err(parse_node_error(&body)),
         other => bail!("下载初始化收到意外响应：{other:?}"),
     };
@@ -411,7 +417,10 @@ pub async fn download_remote_file(
                 let (_idx, data) = decode_chunk(&body)?;
                 hasher.update(data);
                 total_bytes += data.len() as u64;
-                out_file.write_all(data).await.context("写入临时下载文件失败")?;
+                out_file
+                    .write_all(data)
+                    .await
+                    .context("写入临时下载文件失败")?;
             }
             FrameCmd::DownloadDone => {
                 break serde_json::from_slice(&body).context("解析下载结束响应失败")?;

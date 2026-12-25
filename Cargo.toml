@@ -17,7 +17,9 @@ authors = ["RemoteOps Tools Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
+futures-util = "0.3"
 hmac = "0.12"
+regex = "1.11"
 rmcp = { version = "3.12", features = ["server", "transport-io"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1.0"
@@ -26,6 +28,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 tokio = { version = "1.47", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+zeroize = "1.8"
 
 [profile.release]
 opt-level = "z"

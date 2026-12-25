@@ -71,9 +71,15 @@ async fn e2e_probe_and_store_and_forward() {
     std::fs::write(&src, &payload).unwrap();
 
     let pair = issue_ticket_pair(&node, None, 10 * 1024 * 1024, 300).unwrap();
-    let up = upload_local_file(&pair.addr, &pair.cert_pin, &pair.upload_ticket, &src, Some(64 * 1024))
-        .await
-        .unwrap();
+    let up = upload_local_file(
+        &pair.addr,
+        &pair.cert_pin,
+        &pair.upload_ticket,
+        &src,
+        Some(64 * 1024),
+    )
+    .await
+    .unwrap();
     assert_eq!(up.total_bytes, payload.len() as u64);
 
     // 上传完成后未下载前，节点应暂存该任务。

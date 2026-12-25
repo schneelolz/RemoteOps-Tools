@@ -6,10 +6,12 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr;
 use sysinfo::{Disks, Networks, ProcessesToUpdate, System};
+use tool_common::sanitize_command_line;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-    MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+    MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
     UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -19,6 +21,32 @@ use windows_sys::Win32::System::Services::{
     SC_MANAGER_ENUMERATE_SERVICE, SERVICE_QUERY_CONFIG, SERVICE_RUNNING, SERVICE_STATE_ALL,
     SERVICE_STOPPED, SERVICE_WIN32,
 };
+
+const MAX_WIN32_RETRIES: usize = 4;
+
+/// 分配至少 `byte_len` 字节且满足 8 字节对齐的缓冲区，消除 `Vec<u8>` 强转结构体的对齐 UB。
+fn alloc_aligned_u64(byte_len: usize) -> Vec<u64> {
+    let words = byte_len.div_ceil(std::mem::size_of::<u64>()).max(1);
+    vec![0u64; words]
+}
+
+fn buffer_byte_len(buf: &[u64]) -> usize {
+    std::mem::size_of_val(buf)
+}
+
+/// 在调用 `slice::from_raw_parts` 前校验缓冲区字节长度，返回可安全读取的条目数上限。
+fn bounded_table_entries(
+    buf_bytes: usize,
+    table_field_offset: usize,
+    row_size: usize,
+    reported_entries: u32,
+) -> usize {
+    if row_size == 0 || buf_bytes < table_field_offset {
+        return 0;
+    }
+    let max_fit = (buf_bytes - table_field_offset) / row_size;
+    (reported_entries as usize).min(max_fit)
+}
 
 pub async fn host_summary(input: HostSummaryInput) -> Result<Value, (&'static str, String)> {
     let include_networks = input.include_networks.unwrap_or(true);
@@ -65,11 +93,7 @@ pub async fn host_summary(input: HostSummaryInput) -> Result<Value, (&'static st
                         "ips": ips,
                     })
                 })
-                .filter(|v| {
-                    v["ips"]
-                        .as_array()
-                        .is_some_and(|arr| !arr.is_empty())
-                })
+                .filter(|v| v["ips"].as_array().is_some_and(|arr| !arr.is_empty()))
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -158,71 +182,91 @@ fn list_services_sync(input: &ListServicesInput) -> Result<Value, (&'static str,
                 return Ok(json!({ "ok": true, "count": 0, "truncated": false, "services": [] }));
             }
 
-            let mut buf = vec![0u8; bytes_needed as usize];
-            let ok = EnumServicesStatusExW(
-                scm,
-                SC_ENUM_PROCESS_INFO,
-                SERVICE_WIN32,
-                SERVICE_STATE_ALL,
-                buf.as_mut_ptr(),
-                bytes_needed,
-                &mut bytes_needed,
-                &mut services_returned,
-                &mut resume_handle,
-                ptr::null(),
-            );
-            if ok == 0 && std::io::Error::last_os_error().raw_os_error() != Some(ERROR_MORE_DATA as i32) {
-                return Err((
-                    "win32_error",
-                    format!("枚举 Windows 服务失败：{}", std::io::Error::last_os_error()),
-                ));
-            }
-
-            let entries = std::slice::from_raw_parts(
-                buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
-                services_returned as usize,
-            );
-
+            let mut buf = alloc_aligned_u64((bytes_needed as usize).saturating_add(4096));
             let mut out = Vec::new();
             let mut truncated = false;
-            for item in entries {
-                let svc_name = wstr_ptr_to_string(item.lpServiceName);
-                let display_name = wstr_ptr_to_string(item.lpDisplayName);
+            let entry_size = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
 
-                if let Some(kw) = &name_filter
-                    && !svc_name.to_ascii_lowercase().contains(kw)
-                    && !display_name.to_ascii_lowercase().contains(kw)
-                {
-                    continue;
+            for _attempt in 0..MAX_WIN32_RETRIES {
+                let buf_bytes = buffer_byte_len(&buf);
+                let buf_cap_u32 = u32::try_from(buf_bytes).unwrap_or(u32::MAX);
+                bytes_needed = 0;
+                services_returned = 0;
+
+                let ok = EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_STATE_ALL,
+                    buf.as_mut_ptr() as *mut u8,
+                    buf_cap_u32,
+                    &mut bytes_needed,
+                    &mut services_returned,
+                    &mut resume_handle,
+                    ptr::null(),
+                );
+                let more_data = ok == 0
+                    && std::io::Error::last_os_error().raw_os_error()
+                        == Some(ERROR_MORE_DATA as i32);
+                if ok == 0 && !more_data {
+                    return Err((
+                        "win32_error",
+                        format!("枚举 Windows 服务失败：{}", std::io::Error::last_os_error()),
+                    ));
                 }
 
-                let cur_state = item.ServiceStatusProcess.dwCurrentState;
-                let state_str = match cur_state {
-                    SERVICE_RUNNING => "running",
-                    SERVICE_STOPPED => "stopped",
-                    2 => "start_pending",
-                    3 => "stop_pending",
-                    6 => "paused",
-                    _ => "other",
-                };
-                if state_filter != "all" && state_str != state_filter {
-                    continue;
+                let safe_count = (services_returned as usize).min(buf_bytes / entry_size);
+                let entries = std::slice::from_raw_parts(
+                    buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                    safe_count,
+                );
+
+                for item in entries {
+                    let svc_name = wstr_ptr_to_string(item.lpServiceName);
+                    let display_name = wstr_ptr_to_string(item.lpDisplayName);
+
+                    if let Some(kw) = &name_filter
+                        && !svc_name.to_ascii_lowercase().contains(kw)
+                        && !display_name.to_ascii_lowercase().contains(kw)
+                    {
+                        continue;
+                    }
+
+                    let cur_state = item.ServiceStatusProcess.dwCurrentState;
+                    let state_str = match cur_state {
+                        SERVICE_RUNNING => "running",
+                        SERVICE_STOPPED => "stopped",
+                        2 => "start_pending",
+                        3 => "stop_pending",
+                        6 => "paused",
+                        _ => "other",
+                    };
+                    if state_filter != "all" && state_str != state_filter {
+                        continue;
+                    }
+
+                    if out.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+
+                    let (start_type, binary_path) = query_service_config(scm, item.lpServiceName);
+                    out.push(json!({
+                        "name": svc_name,
+                        "display_name": display_name,
+                        "state": state_str,
+                        "pid": item.ServiceStatusProcess.dwProcessId,
+                        "start_type": start_type,
+                        "binary_path": binary_path,
+                    }));
                 }
 
-                if out.len() >= limit {
-                    truncated = true;
+                if truncated || !more_data {
                     break;
                 }
-
-                let (start_type, binary_path) = query_service_config(scm, item.lpServiceName);
-                out.push(json!({
-                    "name": svc_name,
-                    "display_name": display_name,
-                    "state": state_str,
-                    "pid": item.ServiceStatusProcess.dwProcessId,
-                    "start_type": start_type,
-                    "binary_path": binary_path,
-                }));
+                if (bytes_needed as usize) > buf_bytes {
+                    buf = alloc_aligned_u64((bytes_needed as usize).saturating_add(4096));
+                }
             }
 
             Ok(json!({
@@ -249,9 +293,17 @@ unsafe fn query_service_config(
         }
         let mut needed = 0u32;
         QueryServiceConfigW(svc, ptr::null_mut(), 0, &mut needed);
-        let res = if needed > 0 {
-            let mut buf = vec![0u8; needed as usize];
-            if QueryServiceConfigW(svc, buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW, needed, &mut needed) != 0 {
+        let res = if (needed as usize) >= std::mem::size_of::<QUERY_SERVICE_CONFIGW>() {
+            let mut buf = alloc_aligned_u64(needed as usize);
+            let buf_cap = u32::try_from(buffer_byte_len(&buf)).unwrap_or(u32::MAX);
+            if QueryServiceConfigW(
+                svc,
+                buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
+                buf_cap,
+                &mut needed,
+            ) != 0
+                && buffer_byte_len(&buf) >= std::mem::size_of::<QUERY_SERVICE_CONFIGW>()
+            {
                 let cfg = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
                 let start_type = match cfg.dwStartType {
                     0 => "boot",
@@ -263,10 +315,12 @@ unsafe fn query_service_config(
                 }
                 .to_owned();
                 let bin_path = wstr_ptr_to_string(cfg.lpBinaryPathName);
-                (
-                    Some(start_type),
-                    if bin_path.is_empty() { None } else { Some(bin_path) },
-                )
+                let sanitized_path = if bin_path.is_empty() {
+                    None
+                } else {
+                    Some(sanitize_command_line(&bin_path))
+                };
+                (Some(start_type), sanitized_path)
             } else {
                 (None, None)
             }
@@ -362,27 +416,62 @@ struct PortEntry {
 fn collect_tcp4(out: &mut Vec<PortEntry>) {
     unsafe {
         let mut size = 0u32;
-        if GetExtendedTcpTable(ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0)
-            != ERROR_INSUFFICIENT_BUFFER
+        if GetExtendedTcpTable(
+            ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        ) != ERROR_INSUFFICIENT_BUFFER
         {
             return;
         }
-        let mut buf = vec![0u8; size as usize];
-        if GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0)
-            == NO_ERROR
-        {
-            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-            for r in rows {
-                let ip = Ipv4Addr::from(u32::from_be(r.dwLocalAddr));
-                let port = u16::from_be(r.dwLocalPort as u16);
-                out.push(PortEntry {
-                    protocol: "tcp",
-                    addr: ip.to_string(),
-                    port,
-                    pid: r.dwOwningPid,
-                });
+        for _ in 0..MAX_WIN32_RETRIES {
+            if size == 0 {
+                return;
             }
+            let mut buf = alloc_aligned_u64(size as usize);
+            let mut cap = u32::try_from(buffer_byte_len(&buf)).unwrap_or(u32::MAX);
+            let rc = GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut cap,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if rc == NO_ERROR {
+                let buf_bytes = buffer_byte_len(&buf);
+                let header_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                if buf_bytes < std::mem::size_of::<u32>() {
+                    return;
+                }
+                let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                let count = bounded_table_entries(
+                    buf_bytes,
+                    header_offset,
+                    std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
+                    table.dwNumEntries,
+                );
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                for r in rows {
+                    let ip = Ipv4Addr::from(u32::from_be(r.dwLocalAddr));
+                    let port = u16::from_be(r.dwLocalPort as u16);
+                    out.push(PortEntry {
+                        protocol: "tcp",
+                        addr: ip.to_string(),
+                        port,
+                        pid: r.dwOwningPid,
+                    });
+                }
+                return;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                size = cap.max(size.saturating_add(1024));
+                continue;
+            }
+            return;
         }
     }
 }
@@ -390,27 +479,62 @@ fn collect_tcp4(out: &mut Vec<PortEntry>) {
 fn collect_tcp6(out: &mut Vec<PortEntry>) {
     unsafe {
         let mut size = 0u32;
-        if GetExtendedTcpTable(ptr::null_mut(), &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0)
-            != ERROR_INSUFFICIENT_BUFFER
+        if GetExtendedTcpTable(
+            ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        ) != ERROR_INSUFFICIENT_BUFFER
         {
             return;
         }
-        let mut buf = vec![0u8; size as usize];
-        if GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0)
-            == NO_ERROR
-        {
-            let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-            for r in rows {
-                let ip = Ipv6Addr::from(r.ucLocalAddr);
-                let port = u16::from_be(r.dwLocalPort as u16);
-                out.push(PortEntry {
-                    protocol: "tcp6",
-                    addr: ip.to_string(),
-                    port,
-                    pid: r.dwOwningPid,
-                });
+        for _ in 0..MAX_WIN32_RETRIES {
+            if size == 0 {
+                return;
             }
+            let mut buf = alloc_aligned_u64(size as usize);
+            let mut cap = u32::try_from(buffer_byte_len(&buf)).unwrap_or(u32::MAX);
+            let rc = GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut cap,
+                0,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if rc == NO_ERROR {
+                let buf_bytes = buffer_byte_len(&buf);
+                let header_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+                if buf_bytes < std::mem::size_of::<u32>() {
+                    return;
+                }
+                let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                let count = bounded_table_entries(
+                    buf_bytes,
+                    header_offset,
+                    std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>(),
+                    table.dwNumEntries,
+                );
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                for r in rows {
+                    let ip = Ipv6Addr::from(r.ucLocalAddr);
+                    let port = u16::from_be(r.dwLocalPort as u16);
+                    out.push(PortEntry {
+                        protocol: "tcp6",
+                        addr: ip.to_string(),
+                        port,
+                        pid: r.dwOwningPid,
+                    });
+                }
+                return;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                size = cap.max(size.saturating_add(1024));
+                continue;
+            }
+            return;
         }
     }
 }
@@ -418,27 +542,62 @@ fn collect_tcp6(out: &mut Vec<PortEntry>) {
 fn collect_udp4(out: &mut Vec<PortEntry>) {
     unsafe {
         let mut size = 0u32;
-        if GetExtendedUdpTable(ptr::null_mut(), &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
-            != ERROR_INSUFFICIENT_BUFFER
+        if GetExtendedUdpTable(
+            ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        ) != ERROR_INSUFFICIENT_BUFFER
         {
             return;
         }
-        let mut buf = vec![0u8; size as usize];
-        if GetExtendedUdpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
-            == NO_ERROR
-        {
-            let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-            for r in rows {
-                let ip = Ipv4Addr::from(u32::from_be(r.dwLocalAddr));
-                let port = u16::from_be(r.dwLocalPort as u16);
-                out.push(PortEntry {
-                    protocol: "udp",
-                    addr: ip.to_string(),
-                    port,
-                    pid: r.dwOwningPid,
-                });
+        for _ in 0..MAX_WIN32_RETRIES {
+            if size == 0 {
+                return;
             }
+            let mut buf = alloc_aligned_u64(size as usize);
+            let mut cap = u32::try_from(buffer_byte_len(&buf)).unwrap_or(u32::MAX);
+            let rc = GetExtendedUdpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut cap,
+                0,
+                AF_INET as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if rc == NO_ERROR {
+                let buf_bytes = buffer_byte_len(&buf);
+                let header_offset = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+                if buf_bytes < std::mem::size_of::<u32>() {
+                    return;
+                }
+                let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
+                let count = bounded_table_entries(
+                    buf_bytes,
+                    header_offset,
+                    std::mem::size_of::<MIB_UDPROW_OWNER_PID>(),
+                    table.dwNumEntries,
+                );
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                for r in rows {
+                    let ip = Ipv4Addr::from(u32::from_be(r.dwLocalAddr));
+                    let port = u16::from_be(r.dwLocalPort as u16);
+                    out.push(PortEntry {
+                        protocol: "udp",
+                        addr: ip.to_string(),
+                        port,
+                        pid: r.dwOwningPid,
+                    });
+                }
+                return;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                size = cap.max(size.saturating_add(1024));
+                continue;
+            }
+            return;
         }
     }
 }
@@ -446,27 +605,62 @@ fn collect_udp4(out: &mut Vec<PortEntry>) {
 fn collect_udp6(out: &mut Vec<PortEntry>) {
     unsafe {
         let mut size = 0u32;
-        if GetExtendedUdpTable(ptr::null_mut(), &mut size, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
-            != ERROR_INSUFFICIENT_BUFFER
+        if GetExtendedUdpTable(
+            ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET6 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        ) != ERROR_INSUFFICIENT_BUFFER
         {
             return;
         }
-        let mut buf = vec![0u8; size as usize];
-        if GetExtendedUdpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
-            == NO_ERROR
-        {
-            let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-            for r in rows {
-                let ip = Ipv6Addr::from(r.ucLocalAddr);
-                let port = u16::from_be(r.dwLocalPort as u16);
-                out.push(PortEntry {
-                    protocol: "udp6",
-                    addr: ip.to_string(),
-                    port,
-                    pid: r.dwOwningPid,
-                });
+        for _ in 0..MAX_WIN32_RETRIES {
+            if size == 0 {
+                return;
             }
+            let mut buf = alloc_aligned_u64(size as usize);
+            let mut cap = u32::try_from(buffer_byte_len(&buf)).unwrap_or(u32::MAX);
+            let rc = GetExtendedUdpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut cap,
+                0,
+                AF_INET6 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if rc == NO_ERROR {
+                let buf_bytes = buffer_byte_len(&buf);
+                let header_offset = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+                if buf_bytes < std::mem::size_of::<u32>() {
+                    return;
+                }
+                let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
+                let count = bounded_table_entries(
+                    buf_bytes,
+                    header_offset,
+                    std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>(),
+                    table.dwNumEntries,
+                );
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                for r in rows {
+                    let ip = Ipv6Addr::from(r.ucLocalAddr);
+                    let port = u16::from_be(r.dwLocalPort as u16);
+                    out.push(PortEntry {
+                        protocol: "udp6",
+                        addr: ip.to_string(),
+                        port,
+                        pid: r.dwOwningPid,
+                    });
+                }
+                return;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                size = cap.max(size.saturating_add(1024));
+                continue;
+            }
+            return;
         }
     }
 }
@@ -492,6 +686,17 @@ fn round2(val: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_buffer_and_bounds_check_prevent_overflow() {
+        let buf = alloc_aligned_u64(13);
+        assert_eq!(buf.as_ptr().align_offset(std::mem::align_of::<u64>()), 0);
+        assert!(buffer_byte_len(&buf) >= 16);
+
+        // 报告的条目数超过缓冲区实际容量时必须截断到安全上限
+        assert_eq!(bounded_table_entries(64, 4, 24, 999), 2);
+        assert_eq!(bounded_table_entries(2, 4, 24, 1), 0);
+    }
 
     #[tokio::test]
     async fn host_summary_services_and_ports_work() {

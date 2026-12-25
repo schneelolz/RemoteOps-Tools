@@ -38,7 +38,7 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
 /// 将十六进制字符串解析为字节数组（忽略大小写）。
 pub fn hex_to_bytes(hex: &str) -> anyhow::Result<Vec<u8>> {
     let trimmed = hex.trim();
-    if trimmed.len() % 2 != 0 {
+    if !trimmed.len().is_multiple_of(2) {
         anyhow::bail!("十六进制字符串长度必须是偶数");
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
