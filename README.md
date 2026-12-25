@@ -35,15 +35,6 @@ When AI agents troubleshoot PostgreSQL, SQL Server, MySQL, Redis, or Windows ser
 
 ## Architecture & Fallback Design
 
-```mermaid
-flowchart LR
-    AI[AI Client / MCP] -->|1. list_resource_tools| Relay[RemoteOps Relay Tool Center]
-    Relay -->|2. Signed static package| Agent[Field RemoteOps Agent]
-    Agent -->|3. STDIO JSON-RPC| Tool[remoteops-db-tool.exe / host-tool.exe]
-    Tool -->|Native TCP / TLS / Win32 API| Target[(PG / SQL Server / MySQL / SQLite / Redis / OS)]
-    Tool -.->|Incompatible or unreachable| Fallback[AI falls back to PowerShell / native CLI]
-```
-
 > **Core design rule: tool failure ≠ failed investigation.**
 > Every binary shares `crates/tool-common` error wrapping and surfaces structured MCP `result.isError: true` details (network unreachable, auth mismatch, legacy protocol, etc.) so the AI can immediately fall back to `sqlcmd`, `psql`, or PowerShell.
 
