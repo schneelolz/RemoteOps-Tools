@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::fmt;
 use zeroize::Zeroize;
 
-/// 数据库类型枚举。
+/// Database engine type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DbType {
@@ -14,64 +14,64 @@ pub enum DbType {
     Sqlserver,
     /// MySQL / MariaDB
     Mysql,
-    /// SQLite（本地文件数据库）
+    /// SQLite (local database file)
     Sqlite,
 }
 
-/// TLS 连接模式。
+/// TLS connection mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsMode {
-    /// 禁用 TLS（默认，适合本地或内网明文端口）
+    /// Disable TLS (default; suitable for local or trusted LAN plaintext ports)
     #[default]
     Disable,
-    /// 优先尝试 TLS，失败时退回非加密（仅部分驱动支持；SQL Server 对应 EncryptionLevel::On/Off）
+    /// Prefer TLS and fall back to plaintext if unsupported by server
     Prefer,
-    /// 强制 TLS 加密连接
+    /// Require TLS encryption
     Require,
 }
 
-/// 认证模式（主要针对 SQL Server；PostgreSQL 默认使用账号密码）。
+/// Authentication mode (mainly for SQL Server; PostgreSQL/MySQL use password auth).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMode {
-    /// 账号密码认证（默认，对应 SQL Server 身份验证 / PostgreSQL 密码认证）
+    /// Username/password authentication (default)
     #[default]
     Password,
-    /// Windows 集成身份验证（使用当前运行进程所在的 Windows 登录凭据，仅 Windows SQL Server 支持）
+    /// Windows Integrated Authentication using current process identity (Windows SQL Server only)
     WindowsIntegrated,
-    /// 指定 Windows 域/本地账号密码认证（仅 Windows SQL Server 支持）
+    /// Explicit Windows domain/local credentials (Windows SQL Server only)
     Windows,
 }
 
-/// 数据库连接公共参数（全部保存在内存，不写入磁盘或日志，释放时自动清零密码缓冲）。
+/// Shared database connection parameters (held in memory only and zeroized on drop).
 #[derive(Clone, Deserialize, JsonSchema)]
 pub struct DbConnectionInput {
-    /// 数据库类型：`postgres`、`sqlserver`、`mysql` 或 `sqlite`
+    /// Database type: `postgres`, `sqlserver`, `mysql`, or `sqlite`
     pub db_type: DbType,
-    /// 数据库主机名或 IP 地址（`sqlite` 模式可省略）
+    /// Hostname or IP address (optional for `sqlite`; SQL Server supports `HOST\INSTANCE`, `.\INSTANCE`, and `(local)\INSTANCE`)
     #[serde(default)]
     pub host: String,
-    /// 端口号；省略时 postgres 默认 5432，sqlserver 默认 1433，mysql 默认 3306（`sqlite` 忽略）
+    /// Port number (defaults: postgres 5432, sqlserver 1433, mysql 3306; ignored for `sqlite`)
     pub port: Option<u16>,
-    /// 目标数据库名称（`sqlite` 模式下传本地数据库文件路径，如 `D:\data\app.db`）
+    /// Target database name (or local file path in `sqlite` mode)
     pub database: String,
-    /// 认证模式：`password`（默认）、`windows_integrated`（当前 Windows 登录用户免密）、`windows`（指定 Windows 账号）
+    /// Authentication mode: `password` (default), `windows_integrated`, or `windows`
     #[serde(default)]
     pub auth_mode: AuthMode,
-    /// 登录用户名（`auth_mode = "windows_integrated"` 或 `sqlite` 模式可省略）
+    /// Login username (optional for `windows_integrated` or `sqlite`)
     #[serde(default)]
     pub username: String,
-    /// 登录密码（可选；部分本地测试环境允许空密码，`windows_integrated` 或 `sqlite` 模式可省略）
+    /// Login password (optional for passwordless local instances, `windows_integrated`, or `sqlite`)
     #[serde(default)]
     pub password: String,
-    /// TLS 模式：`disable`（默认）、`prefer`、`require`（`sqlite` 忽略）
+    /// TLS mode: `disable` (default), `prefer`, or `require` (ignored for `sqlite`)
     #[serde(default)]
     pub tls_mode: TlsMode,
-    /// 启用 TLS 时是否信任自签名或内网证书（默认 true，便于内网排查）
+    /// Trust self-signed or internal certificates when TLS is enabled (default true)
     #[serde(default = "default_true")]
     pub trust_server_certificate: bool,
-    /// 超时秒数（默认 15～30 秒，最高钳制到 240 秒）
+    /// Timeout in seconds (defaults to 15-30s, clamped to 240s max)
     pub timeout_secs: Option<u64>,
 }
 
@@ -151,45 +151,45 @@ impl DbConnectionInput {
     }
 }
 
-/// `list_tables` 请求参数。
+/// Parameters for `list_tables`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ListTablesInput {
     #[serde(flatten)]
     pub conn: DbConnectionInput,
-    /// 可选 Schema 过滤（例如 `public` 或 `dbo`）；不传则列出所有非系统表
+    /// Optional schema filter (e.g. `public` or `dbo`); omit to list all non-system tables
     pub schema: Option<String>,
-    /// 返回表数量上限（默认 200，最高 1000）
+    /// Maximum tables to return (default 200, max 1000)
     pub limit: Option<usize>,
 }
 
-/// `describe_table` 请求参数。
+/// Parameters for `describe_table`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DescribeTableInput {
     #[serde(flatten)]
     pub conn: DbConnectionInput,
-    /// 表名（例如 `users`；也可传 `schema.table`）
+    /// Table name (e.g. `users` or `schema.table`)
     pub table: String,
-    /// Schema 名称（可选；不传时 postgres 默认 `public`，sqlserver 默认 `dbo`）
+    /// Optional schema name (defaults to `public` for postgres, `dbo` for sqlserver)
     pub schema: Option<String>,
 }
 
-/// `query_readonly` 请求参数。
+/// Parameters for `query_readonly`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct QueryReadonlyInput {
     #[serde(flatten)]
     pub conn: DbConnectionInput,
-    /// 只读 SQL 语句（仅允许单条 SELECT / WITH / SHOW / EXPLAIN / VALUES 查询）
+    /// Single read-only SQL statement (SELECT / WITH / SHOW / EXPLAIN / VALUES only)
     pub sql: String,
-    /// 最大返回行数（默认 200，最高 1000）
+    /// Maximum rows to return (default 200, max 1000)
     pub max_rows: Option<usize>,
 }
 
-/// `execute_sql` 请求参数（显式写操作）。
+/// Parameters for `execute_sql` (explicit mutating SQL).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ExecuteSqlInput {
     #[serde(flatten)]
     pub conn: DbConnectionInput,
-    /// 要执行的 SQL 语句（如 INSERT / UPDATE / DELETE / DDL 等）
+    /// SQL statement to execute (INSERT / UPDATE / DELETE / DDL, etc.)
     pub sql: String,
 }
 
@@ -214,28 +214,28 @@ pub struct ExecuteOutput {
     pub rows_affected: u64,
 }
 
-/// Redis 连接公共参数（全部保存在内存，不写入磁盘或日志，释放时自动清零密码缓冲）。
+/// Shared Redis connection parameters (held in memory only and zeroized on drop).
 #[derive(Clone, Deserialize, JsonSchema)]
 pub struct RedisConnectionInput {
-    /// Redis 主机名或 IP 地址
+    /// Redis hostname or IP address
     pub host: String,
-    /// 端口号（默认 6379）
+    /// Port number (default 6379)
     pub port: Option<u16>,
-    /// 逻辑库索引（默认 0）
+    /// Logical database index (default 0)
     pub db: Option<i64>,
-    /// ACL 用户名（Redis 6+ 可选）
+    /// Optional ACL username (Redis 6+)
     #[serde(default)]
     pub username: String,
-    /// 登录密码（无密码时可省略）
+    /// Optional password
     #[serde(default)]
     pub password: String,
-    /// TLS 模式：`disable`（默认）、`prefer`、`require`
+    /// TLS mode: `disable` (default), `prefer`, or `require`
     #[serde(default)]
     pub tls_mode: TlsMode,
-    /// 启用 TLS 时是否信任自签名或内网证书（默认 true）
+    /// Trust self-signed or internal certificates when TLS is enabled (default true)
     #[serde(default = "default_true")]
     pub trust_server_certificate: bool,
-    /// 超时秒数（默认 15 秒，最高钳制到 240 秒）
+    /// Timeout in seconds (default 15s, clamped to 240s max)
     pub timeout_secs: Option<u64>,
 }
 
@@ -280,38 +280,38 @@ impl RedisConnectionInput {
     }
 }
 
-/// `redis_scan_keys` 请求参数。
+/// Parameters for `redis_scan_keys`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RedisScanKeysInput {
     #[serde(flatten)]
     pub conn: RedisConnectionInput,
-    /// 键匹配模式（默认 `*`）
+    /// Key glob pattern (default `*`)
     pub pattern: Option<String>,
-    /// 游标起点（默认 `0`）
+    /// SCAN cursor start (default `0`)
     pub cursor: Option<u64>,
-    /// 最多返回键数量（默认 100，最高 500）
+    /// Maximum keys to return (default 100, max 500)
     pub count: Option<usize>,
 }
 
-/// `redis_get_value` 请求参数。
+/// Parameters for `redis_get_value`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RedisGetValueInput {
     #[serde(flatten)]
     pub conn: RedisConnectionInput,
-    /// 目标 Key 名称
+    /// Target Redis key name
     pub key: String,
-    /// 集合/列表/哈希等复合结构最多返回元素数（默认 100，最高 500）
+    /// Maximum items for composite structures (default 100, max 500)
     pub max_items: Option<usize>,
 }
 
-/// `redis_exec` 请求参数（显式执行 Redis 命令）。
+/// Parameters for `redis_exec` (explicit Redis command execution).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RedisExecInput {
     #[serde(flatten)]
     pub conn: RedisConnectionInput,
-    /// Redis 命令名（如 `SET`、`DEL`、`EXPIRE`、`TTL`、`HSET` 等）
+    /// Redis command name (e.g. `SET`, `DEL`, `EXPIRE`, `TTL`, `HSET`)
     pub command: String,
-    /// 命令参数列表（按顺序传入，无需 Shell 转义）
+    /// Ordered command arguments (structured array, zero shell escaping)
     #[serde(default)]
     pub args: Vec<String>,
 }

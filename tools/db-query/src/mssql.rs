@@ -7,9 +7,67 @@ use crate::pg::split_schema_table;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
-use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, Row};
+use tiberius::{
+    AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, Row, SqlBrowser,
+};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+const DEFAULT_MSSQL_PORT: u16 = 1433;
+
+/// 解析 SQL Server 的 `host` 与可选命名实例（例如 `127.0.0.1\SQLEXPRESS` 或 `SERVER\INST`）。
+///
+/// - 若 `raw_host` 不包含 `\`，按原样直连；
+/// - 若包含 `\` 且未显式指定非默认端口（`explicit_port` 为 `None` 或 `Some(1433)`），拆出 `(host, Some(instance))` 走 SQL Browser；
+/// - 若用户显式指定了非默认端口（例如 `port = Some(54321)`），则剥离 `\instance` 并直连该端口，避免把业务端口误当作 SQL Browser UDP 端口。
+fn parse_host_and_instance(raw_host: &str, explicit_port: Option<u16>) -> (String, Option<String>) {
+    let trimmed = raw_host.trim();
+    let Some((raw_h, raw_inst)) = trimmed.split_once('\\') else {
+        return (trimmed.to_owned(), None);
+    };
+    let host_part = raw_h.trim();
+    let host =
+        if host_part.is_empty() || host_part == "." || host_part.eq_ignore_ascii_case("(local)") {
+            "localhost".to_owned()
+        } else {
+            host_part.to_owned()
+        };
+    let inst = raw_inst.trim();
+    if inst.is_empty() {
+        return (host, None);
+    }
+    let has_custom_port = explicit_port.is_some_and(|p| p != DEFAULT_MSSQL_PORT);
+    if has_custom_port {
+        (host, None)
+    } else {
+        (host, Some(inst.to_owned()))
+    }
+}
+
+fn is_mssql_tls_error(err: &tiberius::error::Error, tls_mode: TlsMode) -> bool {
+    if matches!(err, tiberius::error::Error::Tls(_)) {
+        return true;
+    }
+    if tls_mode == TlsMode::Disable {
+        return false;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+        || lower.contains("protocol version")
+        || lower.contains("certificate")
+}
+
+fn format_mssql_connect_error(err: &tiberius::error::Error, tls_mode: TlsMode) -> String {
+    if is_mssql_tls_error(err, tls_mode) {
+        format!(
+            "SQL Server 认证/握手失败：{err}（若目标为仅支持 TLS 1.0/1.1 的老版 SQL Server，可设 tls_mode=disable 或回退 sqlcmd）"
+        )
+    } else {
+        format!("SQL Server 认证/握手失败：{err}")
+    }
+}
 
 async fn connect_mssql(
     conn: &DbConnectionInput,
@@ -20,9 +78,15 @@ async fn connect_mssql(
 async fn connect_mssql_inner(
     conn: &DbConnectionInput,
 ) -> Result<Client<Compat<TcpStream>>, (&'static str, String)> {
+    let (host, instance_name) = parse_host_and_instance(&conn.host, conn.port);
     let mut cfg = Config::new();
-    cfg.host(conn.host.trim());
-    cfg.port(conn.resolved_port());
+    cfg.host(&host);
+    if let Some(inst) = &instance_name {
+        // 命名实例由 SQL Browser（默认 UDP 1434）动态解析实际 TCP 端口，因此不覆盖为默认 1433。
+        cfg.instance_name(inst);
+    } else {
+        cfg.port(conn.resolved_port());
+    }
     cfg.database(conn.database.trim());
     match conn.auth_mode {
         AuthMode::Password => {
@@ -63,15 +127,27 @@ async fn connect_mssql_inner(
         cfg.trust_cert();
     }
 
-    let tcp = TcpStream::connect(cfg.get_addr())
-        .await
-        .map_err(|e| ("connect_failed", format!("SQL Server TCP 连接失败：{e}")))?;
+    let tcp = if instance_name.is_some() {
+        TcpStream::connect_named(&cfg).await.map_err(|e| {
+            (
+                "connect_failed",
+                format!("SQL Server 命名实例连接失败（请确认 SQL Browser 服务已启动或显式指定实例端口）：{e}"),
+            )
+        })?
+    } else {
+        TcpStream::connect(cfg.get_addr())
+            .await
+            .map_err(|e| ("connect_failed", format!("SQL Server TCP 连接失败：{e}")))?
+    };
     tcp.set_nodelay(true)
         .map_err(|e| ("connect_failed", format!("设置 TCP_NODELAY 失败：{e}")))?;
 
-    Client::connect(cfg, tcp.compat_write())
-        .await
-        .map_err(|e| ("connect_failed", format!("SQL Server 认证/握手失败：{e}")))
+    Client::connect(cfg, tcp.compat_write()).await.map_err(|e| {
+        (
+            "connect_failed",
+            format_mssql_connect_error(&e, conn.tls_mode),
+        )
+    })
 }
 
 async fn apply_lock_timeout(client: &mut Client<Compat<TcpStream>>, timeout_secs: u64) {
@@ -346,5 +422,63 @@ fn mssql_data_to_json(row: &Row, idx: usize, data: &ColumnData<'_>) -> Value {
         ColumnData::Xml(v) => v
             .as_ref()
             .map_or(Value::Null, |x| truncate_cell_string(&x.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_named_instance_and_direct_hosts() {
+        assert_eq!(
+            parse_host_and_instance("127.0.0.1", None),
+            ("127.0.0.1".to_owned(), None)
+        );
+        assert_eq!(
+            parse_host_and_instance("127.0.0.1\\SQLEXPRESS", None),
+            ("127.0.0.1".to_owned(), Some("SQLEXPRESS".to_owned()))
+        );
+        assert_eq!(
+            parse_host_and_instance(" SERVER\\INST ", Some(1433)),
+            ("SERVER".to_owned(), Some("INST".to_owned()))
+        );
+        assert_eq!(
+            parse_host_and_instance(".\\SQLEXPRESS", None),
+            ("localhost".to_owned(), Some("SQLEXPRESS".to_owned()))
+        );
+        assert_eq!(
+            parse_host_and_instance("(local)\\SQL2019", None),
+            ("localhost".to_owned(), Some("SQL2019".to_owned()))
+        );
+        // 显式指定非默认端口时按直连处理并剥离实例名
+        assert_eq!(
+            parse_host_and_instance("127.0.0.1\\SQLEXPRESS", Some(54321)),
+            ("127.0.0.1".to_owned(), None)
+        );
+        // 实例名为空时回退直连
+        assert_eq!(
+            parse_host_and_instance("127.0.0.1\\", None),
+            ("127.0.0.1".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn formats_tls_handshake_hint_on_tls_errors() {
+        let tls_err = tiberius::error::Error::Tls("protocol version unsupported".to_owned());
+        let msg = format_mssql_connect_error(&tls_err, TlsMode::Prefer);
+        assert!(msg.contains("TLS 1.0/1.1"));
+        assert!(msg.contains("tls_mode=disable"));
+        assert!(msg.contains("sqlcmd"));
+
+        let io_tls_err = tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::InvalidData,
+            message: "TLS handshake failed".to_owned(),
+        };
+        assert!(format_mssql_connect_error(&io_tls_err, TlsMode::Require).contains("TLS 1.0/1.1"));
+        assert!(!format_mssql_connect_error(&io_tls_err, TlsMode::Disable).contains("TLS 1.0/1.1"));
+
+        let other_err = tiberius::error::Error::Protocol("login failed".into());
+        assert!(!format_mssql_connect_error(&other_err, TlsMode::Prefer).contains("TLS 1.0/1.1"));
     }
 }

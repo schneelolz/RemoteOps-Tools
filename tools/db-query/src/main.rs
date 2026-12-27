@@ -35,7 +35,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "test_connection",
-        description = "测试 PostgreSQL、SQL Server、MySQL 或 SQLite 数据库连接，返回服务端版本、当前库名和登录用户。凭据仅在内存中本次调用使用，不落盘。"
+        description = "Test PostgreSQL, SQL Server, MySQL/MariaDB, or SQLite connectivity and return server version, active database, and login user. Credentials stay in memory for this call only."
     )]
     async fn test_connection(
         &self,
@@ -61,7 +61,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "list_tables",
-        description = "列出 PostgreSQL、SQL Server、MySQL 或 SQLite 数据库中的表与视图，可按 schema 过滤并限制返回条数。"
+        description = "List tables and views in PostgreSQL, SQL Server, MySQL/MariaDB, or SQLite with optional schema filter and row limit."
     )]
     async fn list_tables(&self, Parameters(input): Parameters<ListTablesInput>) -> CallToolResult {
         if let Err((code, msg)) = input.conn.validate() {
@@ -84,7 +84,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "describe_table",
-        description = "查询指定数据表的字段名、数据类型、是否可空及默认值定义。"
+        description = "Inspect column names, data types, nullability, and default values for a target table."
     )]
     async fn describe_table(
         &self,
@@ -113,7 +113,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "query_readonly",
-        description = "执行单条只读 SQL 查询（仅允许 SELECT / WITH / SHOW / EXPLAIN / VALUES），默认限制最多返回 200 行和 30 秒超时；返回 columns 与 rows JSON。"
+        description = "Execute a single read-only SQL query (SELECT / WITH / SHOW / EXPLAIN / VALUES only). Defaults to 200 rows (max 1000) and 30s timeout; returns JSON columns and rows."
     )]
     async fn query_readonly(
         &self,
@@ -142,7 +142,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "execute_sql",
-        description = "显式执行写入或变更 SQL（INSERT / UPDATE / DELETE / DDL 等），返回受影响行数 rows_affected。仅在用户明确要求修改数据库时使用。"
+        description = "Explicitly execute a mutating or DDL SQL statement (INSERT / UPDATE / DELETE / DDL) and return rows_affected. Use only when the user explicitly requests database modifications."
     )]
     async fn execute_sql(&self, Parameters(input): Parameters<ExecuteSqlInput>) -> CallToolResult {
         if let Err((code, msg)) = input.conn.validate() {
@@ -168,7 +168,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "redis_ping",
-        description = "测试 Redis 连通性并切换逻辑库，返回版本、内存占用与当前 DB Key 总数。"
+        description = "Test Redis connectivity on the selected logical DB and return version, memory usage, and key count."
     )]
     async fn redis_ping(
         &self,
@@ -186,7 +186,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "redis_scan_keys",
-        description = "使用安全的 SCAN 游标按 pattern 分页扫描 Redis Key，返回名称、类型与 TTL 过期时间（不使用会阻塞服务的 KEYS *）。"
+        description = "Paginate Redis keys using non-blocking SCAN by pattern, returning key names, types, and TTLs (never uses blocking KEYS *)."
     )]
     async fn redis_scan_keys(
         &self,
@@ -204,7 +204,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "redis_get_value",
-        description = "只读查看指定 Redis Key 的内容与 TTL，支持 String、Hash、List、Set、ZSet，自动限制大集合返回条数。"
+        description = "Read-only inspection of a Redis key value and TTL for String, Hash, List, Set, or ZSet with bounded item and payload limits."
     )]
     async fn redis_get_value(
         &self,
@@ -222,7 +222,7 @@ impl DbQueryServer {
 
     #[tool(
         name = "redis_exec",
-        description = "显式执行任意 Redis 命令（如 SET / DEL / EXPIRE / HSET 等），结构化传参，无需 Shell 转义。"
+        description = "Explicitly execute any structured Redis command (e.g. SET / DEL / EXPIRE / HSET) with array arguments and zero shell escaping."
     )]
     async fn redis_exec(&self, Parameters(input): Parameters<RedisExecInput>) -> CallToolResult {
         if let Err((code, msg)) = input.conn.validate() {
@@ -245,7 +245,7 @@ impl ServerHandler for DbQueryServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "RemoteOps 轻量数据库排障工具：支持 PostgreSQL、SQL Server、MySQL、SQLite 与 Redis 的连接测试、结构/键查看、只读查询及显式写入。排障优先使用只读工具。",
+                "RemoteOps lightweight database diagnostic tool supporting PostgreSQL, SQL Server, MySQL/MariaDB, SQLite, and Redis (connectivity, schema/key inspection, read-only queries, and explicit writes). Prefer read-only tools for investigation.",
             )
     }
 }

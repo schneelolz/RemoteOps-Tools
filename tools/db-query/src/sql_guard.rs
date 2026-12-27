@@ -5,12 +5,14 @@ pub fn validate_readonly_sql(sql: &str) -> Result<(), String> {
         return Err("SQL 不能为空".to_owned());
     }
 
-    // 同时按标准 SQL（仅 '' 转义）与 MySQL 反斜杠转义（\' / \\）两种词法规则校验，
-    // 彻底堵死利用跨方言引号解析差异构造的词法绕过攻击。
-    let std_tokens = tokenize_sql_outside_literals(trimmed, false)?;
-    let bs_tokens = tokenize_sql_outside_literals(trimmed, true)?;
-    validate_token_stream(&std_tokens)?;
-    validate_token_stream(&bs_tokens)?;
+    // 同时按标准 SQL / MySQL 反斜杠转义（\' / \\）及 `#` 单行注释（MySQL）全组合校验，
+    // 彻底堵死利用跨方言引号或注释解析差异构造的词法绕过攻击。
+    for (backslash_escapes, hash_comments) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let tokens = tokenize_sql_outside_literals(trimmed, backslash_escapes, hash_comments)?;
+        validate_token_stream(&tokens)?;
+    }
     Ok(())
 }
 
@@ -118,10 +120,11 @@ fn match_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// 提取注释与字符串字面量之外的词法单元，同时拦截多语句分号、MySQL 条件注释与未闭合字面量/注释。
+/// 提取注释与字符串字面量之外的词法单元，同时拦截多语句分号、MySQL 条件注释、嵌套块注释与未闭合字面量/注释。
 fn tokenize_sql_outside_literals(
     sql: &str,
     backslash_escapes: bool,
+    hash_comments: bool,
 ) -> Result<Vec<String>, String> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -144,28 +147,36 @@ fn tokenize_sql_outside_literals(
             }
             continue;
         }
-        // 块注释 /* ... */（支持 PostgreSQL 嵌套块注释，直接拒绝 MySQL 条件注释 /*!...*/）
+        // MySQL 单行注释 #（双通道校验中按开启/关闭分别解析，阻断 `# '` 吞引号绕过）
+        if hash_comments && b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // 块注释 /* ... */（直接拒绝 MySQL 条件注释 /*!...*/ 及跨方言存在解析歧义的嵌套 /*）
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             if i + 2 < len && bytes[i + 2] == b'!' {
                 return Err("只读查询禁止包含 MySQL 条件注释 /*!...*/".to_owned());
             }
             i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
+            let mut closed = false;
+            while i < len {
                 if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
                     if i + 2 < len && bytes[i + 2] == b'!' {
                         return Err("只读查询禁止包含 MySQL 条件注释 /*!...*/".to_owned());
                     }
-                    depth += 1;
-                    i += 2;
+                    return Err("只读查询禁止包含嵌套块注释 /* ... /* ... */".to_owned());
                 } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
                     i += 2;
+                    closed = true;
+                    break;
                 } else {
                     i += 1;
                 }
             }
-            if depth != 0 {
+            if !closed {
                 return Err("SQL 存在未闭合的 /* ... */ 块注释".to_owned());
             }
             continue;
@@ -321,7 +332,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allows_standard_select_cte_dollar_quote_and_nested_comments() {
+    fn allows_standard_select_cte_dollar_quote_and_single_level_comments() {
         assert!(validate_readonly_sql("SELECT id, name FROM users WHERE active = true;").is_ok());
         assert!(
             validate_readonly_sql("-- comment\nWITH t AS (SELECT 1 AS a) SELECT * FROM t").is_ok()
@@ -331,8 +342,9 @@ mod tests {
         assert!(validate_readonly_sql("SELECT [delete], [kill] FROM [dbo].[users]").is_ok());
         assert!(validate_readonly_sql("SELECT $$delete from users; drop table x$$ AS s").is_ok());
         assert!(validate_readonly_sql("SELECT $tag$KILL 55; SHUTDOWN$tag$ AS s").is_ok());
-        assert!(validate_readonly_sql("SELECT /* outer /* inner */ still comment */ 1").is_ok());
+        assert!(validate_readonly_sql("SELECT /* single comment */ 1").is_ok());
         assert!(validate_readonly_sql("SELECT 'it''s ok' AS txt").is_ok());
+        assert!(validate_readonly_sql("SELECT data #> '{a}' FROM docs").is_ok());
     }
 
     #[test]
@@ -385,6 +397,17 @@ mod tests {
         assert!(validate_readonly_sql(r"SELECT 'abc\''; DROP TABLE users").is_err());
         assert!(validate_readonly_sql(r"SELECT 'abc\\'; DROP TABLE users --").is_err());
         assert!(validate_readonly_sql(r"SELECT '\'; DROP TABLE users --'").is_err());
+
+        // MySQL `#` 单行注释吞引号绕过
+        assert!(validate_readonly_sql("SELECT 1 # '\n, LOAD_FILE('/etc/passwd') -- '").is_err());
+        assert!(validate_readonly_sql("SELECT 'x' # '\nINTO OUTFILE '/tmp/pwn' -- '").is_err());
+        assert!(validate_readonly_sql("SELECT 1 # '\n; DROP TABLE users -- '").is_err());
+
+        // 跨方言嵌套块注释绕过（MySQL 不支持嵌套 /* /* */ */）
+        assert!(
+            validate_readonly_sql("SELECT 1 /* /* */ , LOAD_FILE('/etc/passwd') -- */").is_err()
+        );
+        assert!(validate_readonly_sql("SELECT /* outer /* inner */ still comment */ 1").is_err());
     }
 
     #[test]

@@ -404,9 +404,10 @@ pub async fn execute_sql(
     let sql_owned = sql.trim().to_owned();
 
     run_blocking_cancellable(db_path, false, timeout_secs, move |conn| {
+        let before = conn.total_changes();
         conn.execute_batch(&sql_owned)
             .map_err(|e| map_sqlite_err("execute_failed", "SQLite 执行失败", e))?;
-        let rows_affected = conn.changes();
+        let rows_affected = conn.total_changes().saturating_sub(before);
 
         Ok(ExecuteOutput {
             ok: true,
@@ -601,5 +602,37 @@ mod tests {
         assert_eq!(err.0, "unsupported_version");
 
         let _ = std::fs::remove_file(&v2_path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_execute_sql_accumulates_total_changes_across_batch() {
+        let db_path = temp_db_path("batch_changes");
+        let conn = sqlite_conn(&db_path);
+
+        let batch = execute_sql(
+            &conn,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);
+             INSERT INTO items (val) VALUES ('a');
+             INSERT INTO items (val) VALUES ('b'), ('c');
+             UPDATE items SET val = val || '_ok' WHERE id <= 2;",
+            15,
+        )
+        .await
+        .expect("multi-statement execute_sql should succeed");
+        // 1 (第一条 INSERT) + 2 (第二条 INSERT) + 2 (UPDATE) = 5
+        assert_eq!(batch.rows_affected, 5);
+
+        let batch2 = execute_sql(
+            &conn,
+            "UPDATE items SET val = 'z' WHERE id = 1;
+             DELETE FROM items WHERE id IN (2, 3);",
+            15,
+        )
+        .await
+        .expect("second multi-statement batch should succeed");
+        // 1 (UPDATE) + 2 (DELETE) = 3
+        assert_eq!(batch2.rows_affected, 3);
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

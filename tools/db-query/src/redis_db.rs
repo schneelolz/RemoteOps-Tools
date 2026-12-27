@@ -269,13 +269,10 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
                 .query_async(&mut con)
                 .await
                 .map_err(|e| ("query_failed", format!("读取 List 失败：{e}")))?;
-            let arr: Vec<Value> = items
-                .iter()
-                .map(|v| redis_value_to_json_bounded(v, &mut budget))
-                .collect();
+            let arr = collect_bounded_list_items(&items, max_items, &mut budget);
             (
                 json!({ "total_len": total, "items": arr }),
-                total > max_items || budget.truncated,
+                total > arr.len() || budget.truncated,
             )
         }
         "set" => {
@@ -292,16 +289,9 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
                 .query_async(&mut con)
                 .await
                 .map_err(|e| ("query_failed", format!("读取 Set 失败：{e}")))?;
-            let truncated = total > items.len() || items.len() > max_items;
-            let arr: Vec<Value> = items
-                .into_iter()
-                .take(max_items)
-                .map(|v| redis_value_to_json_bounded(&v, &mut budget))
-                .collect();
-            (
-                json!({ "total_len": total, "items": arr }),
-                truncated || budget.truncated,
-            )
+            let arr = collect_bounded_list_items(&items, max_items, &mut budget);
+            let truncated = total > arr.len() || items.len() > arr.len() || budget.truncated;
+            (json!({ "total_len": total, "items": arr }), truncated)
         }
         "zset" => {
             let total: usize = redis::cmd("ZCARD")
@@ -317,18 +307,10 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
                 .query_async(&mut con)
                 .await
                 .map_err(|e| ("query_failed", format!("读取 ZSet 失败：{e}")))?;
-            let mut pairs = Vec::new();
-            for chunk in items.chunks(2) {
-                if chunk.len() == 2 {
-                    pairs.push(json!({
-                        "member": redis_value_to_json_bounded(&chunk[0], &mut budget),
-                        "score": redis_value_to_json_bounded(&chunk[1], &mut budget),
-                    }));
-                }
-            }
+            let pairs = collect_bounded_zset_items(&items, max_items, &mut budget);
             (
                 json!({ "total_len": total, "items": pairs }),
-                total > max_items || budget.truncated,
+                total > pairs.len() || budget.truncated,
             )
         }
         "hash" => {
@@ -345,18 +327,7 @@ pub async fn get_value(input: &RedisGetValueInput) -> Result<Value, (&'static st
                 .query_async(&mut con)
                 .await
                 .map_err(|e| ("query_failed", format!("读取 Hash 失败：{e}")))?;
-            let mut obj = Map::new();
-            for chunk in raw_pairs.chunks(2) {
-                if chunk.len() == 2 && obj.len() < max_items {
-                    obj.insert(
-                        truncate_utf8_text(
-                            &redis_value_to_lossy_string(&chunk[0]),
-                            MAX_CELL_TEXT_BYTES,
-                        ),
-                        redis_value_to_json_bounded(&chunk[1], &mut budget),
-                    );
-                }
-            }
+            let obj = collect_bounded_hash_entries(&raw_pairs, max_items, &mut budget);
             let truncated = total > obj.len() || budget.truncated;
             (
                 json!({ "total_len": total, "entries": Value::Object(obj) }),
@@ -482,9 +453,8 @@ impl RedisBudget {
         }
     }
 
-    fn consume_value(&mut self, val: &Value) -> bool {
-        let sz = estimate_json_bytes(val) + 1;
-        if self.used_bytes + sz > self.max_payload_bytes {
+    fn consume_bytes(&mut self, sz: usize, allow_first_overflow: bool) -> bool {
+        if !allow_first_overflow && self.used_bytes + sz > self.max_payload_bytes {
             self.mark_truncated(format!(
                 "Redis 返回体积超过 {} KiB 上限，已截断",
                 self.max_payload_bytes / 1024
@@ -494,6 +464,73 @@ impl RedisBudget {
         self.used_bytes += sz;
         true
     }
+
+    fn consume_value(&mut self, val: &Value) -> bool {
+        let sz = estimate_json_bytes(val) + 1;
+        self.consume_bytes(sz, false)
+    }
+}
+
+fn collect_bounded_list_items(
+    items: &[RedisVal],
+    max_items: usize,
+    budget: &mut RedisBudget,
+) -> Vec<Value> {
+    let mut out = Vec::with_capacity(items.len().min(max_items));
+    for item in items.iter().take(max_items) {
+        let converted = redis_value_to_json_bounded(item, budget);
+        let sz = estimate_json_bytes(&converted) + 1;
+        if !budget.consume_bytes(sz, out.is_empty()) {
+            break;
+        }
+        out.push(converted);
+    }
+    out
+}
+
+fn collect_bounded_zset_items(
+    items: &[RedisVal],
+    max_items: usize,
+    budget: &mut RedisBudget,
+) -> Vec<Value> {
+    let mut pairs = Vec::with_capacity((items.len() / 2).min(max_items));
+    for chunk in items.chunks(2).take(max_items) {
+        if chunk.len() != 2 {
+            continue;
+        }
+        let pair = json!({
+            "member": redis_value_to_json_bounded(&chunk[0], budget),
+            "score": redis_value_to_json_bounded(&chunk[1], budget),
+        });
+        let sz = estimate_json_bytes(&pair) + 1;
+        if !budget.consume_bytes(sz, pairs.is_empty()) {
+            break;
+        }
+        pairs.push(pair);
+    }
+    pairs
+}
+
+fn collect_bounded_hash_entries(
+    raw_pairs: &[RedisVal],
+    max_items: usize,
+    budget: &mut RedisBudget,
+) -> Map<String, Value> {
+    let mut obj = Map::new();
+    for chunk in raw_pairs.chunks(2) {
+        if chunk.len() != 2 || obj.len() >= max_items {
+            break;
+        }
+        let field =
+            truncate_utf8_text(&redis_value_to_lossy_string(&chunk[0]), MAX_CELL_TEXT_BYTES);
+        let value = redis_value_to_json_bounded(&chunk[1], budget);
+        let entry_bytes = field.len() + 3 + estimate_json_bytes(&value) + 1;
+        if !budget.consume_bytes(entry_bytes, obj.is_empty()) {
+            break;
+        }
+        obj.insert(field, value);
+    }
+    obj
 }
 
 fn redis_value_to_lossy_string(val: &RedisVal) -> String {
@@ -648,5 +685,36 @@ mod tests {
             redis_value_to_json_bounded(&RedisVal::Array(huge_items), &mut small_budget);
         assert!(small_budget.truncated);
         assert!(json_val2.as_array().unwrap().len() < 10);
+    }
+
+    #[test]
+    fn redis_get_value_composite_collectors_enforce_payload_budget() {
+        let huge_bulk: Vec<RedisVal> = (0..100)
+            .map(|_| RedisVal::BulkString(vec![b'a'; 4096]))
+            .collect();
+        let mut list_budget = RedisBudget::new(500, 16 * 1024);
+        let list_out = collect_bounded_list_items(&huge_bulk, 500, &mut list_budget);
+        assert!(list_budget.truncated);
+        assert!(list_out.len() <= 4);
+
+        let mut zset_raw = Vec::new();
+        for idx in 0..50 {
+            zset_raw.push(RedisVal::BulkString(vec![b'm'; 4096]));
+            zset_raw.push(RedisVal::BulkString(format!("{idx}").into_bytes()));
+        }
+        let mut zset_budget = RedisBudget::new(500, 16 * 1024);
+        let zset_out = collect_bounded_zset_items(&zset_raw, 500, &mut zset_budget);
+        assert!(zset_budget.truncated);
+        assert!(zset_out.len() <= 4);
+
+        let mut hash_raw = Vec::new();
+        for idx in 0..50 {
+            hash_raw.push(RedisVal::BulkString(format!("k{idx}").into_bytes()));
+            hash_raw.push(RedisVal::BulkString(vec![b'v'; 4096]));
+        }
+        let mut hash_budget = RedisBudget::new(500, 16 * 1024);
+        let hash_out = collect_bounded_hash_entries(&hash_raw, 500, &mut hash_budget);
+        assert!(hash_budget.truncated);
+        assert!(hash_out.len() <= 4);
     }
 }

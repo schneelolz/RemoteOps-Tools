@@ -38,23 +38,47 @@ async fn connect_mysql(conn: &DbConnectionInput) -> Result<Conn, (&'static str, 
     tool_common::run_connect_with_timeout(conn.timeout_secs, connect_mysql_inner(conn)).await
 }
 
+// 显式锁定 ring 加密后端，维持零外部 C 依赖静态编译，避免多 provider 共存时触发 panic。
+#[allow(deprecated)]
+fn ensure_rustls_ring_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+fn is_tcp_connection_refused(err: &mysql_async::Error) -> bool {
+    matches!(
+        err,
+        mysql_async::Error::Io(mysql_async::IoError::Io(io_err))
+            if io_err.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
 async fn connect_mysql_inner(conn: &DbConnectionInput) -> Result<Conn, (&'static str, String)> {
     match conn.tls_mode {
         TlsMode::Disable => Conn::new(build_opts(conn, false))
             .await
             .map_err(|e| ("connect_failed", format!("MySQL 连接失败：{e}"))),
-        TlsMode::Require => Conn::new(build_opts(conn, true))
-            .await
-            .map_err(|e| ("connect_failed", format!("MySQL TLS 连接失败：{e}"))),
-        TlsMode::Prefer => match Conn::new(build_opts(conn, true)).await {
-            Ok(c) => Ok(c),
-            Err(_) => Conn::new(build_opts(conn, false)).await.map_err(|e| {
-                (
+        TlsMode::Require => {
+            ensure_rustls_ring_provider();
+            Conn::new(build_opts(conn, true))
+                .await
+                .map_err(|e| ("connect_failed", format!("MySQL TLS 连接失败：{e}")))
+        }
+        TlsMode::Prefer => {
+            ensure_rustls_ring_provider();
+            match Conn::new(build_opts(conn, true)).await {
+                Ok(c) => Ok(c),
+                Err(tls_err) if is_tcp_connection_refused(&tls_err) => Err((
                     "connect_failed",
-                    format!("MySQL 连接失败（已尝试 TLS 与明文）：{e}"),
-                )
-            }),
-        },
+                    format!("MySQL 连接失败（端口拒绝连接）：{tls_err}"),
+                )),
+                Err(_) => Conn::new(build_opts(conn, false)).await.map_err(|e| {
+                    (
+                        "connect_failed",
+                        format!("MySQL 连接失败（已尝试 TLS 与明文）：{e}"),
+                    )
+                }),
+            }
+        }
     }
 }
 
@@ -342,6 +366,183 @@ fn mysql_value_to_json(val: Option<&MyValue>) -> Value {
             } else {
                 Value::String(format!("{sign}{total_hours:02}:{m:02}:{s:02}.{us:06}"))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::AuthMode;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 构造一个最小合法的 MySQL Protocol v10 服务端初始握手包（可选开启 `CLIENT_SSL` 能力位）。
+    fn build_mock_mysql_handshake_packet(enable_ssl: bool) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(10u8); // protocol_version = 10
+        payload.extend_from_slice(b"8.0.36-mock\0"); // server_version
+        payload.extend_from_slice(&1u32.to_le_bytes()); // connection_id
+        payload.extend_from_slice(b"12345678"); // auth_plugin_data_part_1 (8 bytes)
+        payload.push(0u8); // filler
+
+        // capability_flags_lower: CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | (可选 CLIENT_SSL)
+        let mut cap_lower: u16 = 0x0001 | 0x0200 | 0x8000;
+        if enable_ssl {
+            cap_lower |= 0x0800; // CLIENT_SSL
+        }
+        payload.extend_from_slice(&cap_lower.to_le_bytes());
+        payload.push(33u8); // character_set (utf8_general_ci)
+        payload.extend_from_slice(&0x0002u16.to_le_bytes()); // status_flags
+        let cap_upper: u16 = 0x0008; // CLIENT_PLUGIN_AUTH
+        payload.extend_from_slice(&cap_upper.to_le_bytes());
+        payload.push(21u8); // auth_plugin_data_len
+        payload.extend_from_slice(&[0u8; 10]); // reserved
+        payload.extend_from_slice(b"901234567890\0"); // auth_plugin_data_part_2 (13 bytes)
+        payload.extend_from_slice(b"mysql_native_password\0");
+
+        let len = payload.len();
+        let mut packet = Vec::with_capacity(4 + len);
+        packet.push((len & 0xFF) as u8);
+        packet.push(((len >> 8) & 0xFF) as u8);
+        packet.push(((len >> 16) & 0xFF) as u8);
+        packet.push(0u8); // sequence_id = 0
+        packet.extend_from_slice(&payload);
+        packet
+    }
+
+    /// 构造一个 MySQL ERR_Packet（拒绝登录），用于验证客户端成功降级到明文握手。
+    fn build_mock_mysql_err_packet(seq_id: u8, message: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(0xFFu8); // ERR header
+        payload.extend_from_slice(&1045u16.to_le_bytes()); // ER_ACCESS_DENIED_ERROR
+        payload.push(b'#');
+        payload.extend_from_slice(b"28000");
+        payload.extend_from_slice(message.as_bytes());
+
+        let len = payload.len();
+        let mut packet = Vec::with_capacity(4 + len);
+        packet.push((len & 0xFF) as u8);
+        packet.push(((len >> 8) & 0xFF) as u8);
+        packet.push(((len >> 16) & 0xFF) as u8);
+        packet.push(seq_id);
+        packet.extend_from_slice(&payload);
+        packet
+    }
+
+    fn make_mysql_conn(port: u16, tls_mode: TlsMode) -> DbConnectionInput {
+        DbConnectionInput {
+            db_type: DbType::Mysql,
+            host: "127.0.0.1".to_owned(),
+            port: Some(port),
+            database: "test_db".to_owned(),
+            auth_mode: AuthMode::Password,
+            username: "root".to_owned(),
+            password: "secret".to_owned(),
+            tls_mode,
+            trust_server_certificate: true,
+            timeout_secs: Some(8),
+        }
+    }
+
+    #[test]
+    fn build_opts_configures_ssl_according_to_flag() {
+        let conn = make_mysql_conn(3306, TlsMode::Require);
+        let tls_opts: mysql_async::Opts = build_opts(&conn, true).into();
+        let ssl = tls_opts.ssl_opts().expect("use_tls=true 时应配置 ssl_opts");
+        assert!(ssl.accept_invalid_certs());
+        assert!(ssl.skip_domain_validation());
+
+        let plain_opts: mysql_async::Opts = build_opts(&conn, false).into();
+        assert!(plain_opts.ssl_opts().is_none());
+    }
+
+    #[tokio::test]
+    async fn mysql_tls_require_hits_real_tls_path_without_panic() {
+        // 模拟宣称支持 CLIENT_SSL 的 MySQL 服务端：收到 SSLRequest 后直接关闭连接，
+        // 迫使 mysql_async 进入真实 rustls 握手路径，确认不会 panic 且优雅返回 connect_failed。
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let handshake = build_mock_mysql_handshake_packet(true);
+                let _ = stream.write_all(&handshake).await;
+                let mut buf = [0u8; 64];
+                // 读取客户端发来的 SSLRequest 后立刻断开（制造 TLS 握手失败）
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let conn = make_mysql_conn(port, TlsMode::Require);
+        let err = connect_mysql(&conn)
+            .await
+            .expect_err("伪 TLS 端口必须返回错误而不是成功");
+        assert_eq!(err.0, "connect_failed");
+        assert!(err.1.contains("MySQL TLS 连接失败"), "实际错误：{}", err.1);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn mysql_tls_prefer_falls_back_to_plaintext_without_panic() {
+        // 模拟不支持 TLS 的 MySQL 服务端：
+        // 第 1 次连接（TLS 尝试）返回不带 CLIENT_SSL 的握手包，驱动拒绝 TLS；
+        // 第 2 次连接（明文降级）进入明文认证，服务端返回 ERR_Packet 证实确实发生了明文重试。
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accept_count);
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let handshake = build_mock_mysql_handshake_packet(false);
+                    let _ = stream.write_all(&handshake).await;
+                    if idx == 1 {
+                        let mut buf = [0u8; 256];
+                        let _ = stream.read(&mut buf).await;
+                        let err_pkt = build_mock_mysql_err_packet(2, "mock plaintext reached");
+                        let _ = stream.write_all(&err_pkt).await;
+                    }
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let conn = make_mysql_conn(port, TlsMode::Prefer);
+        let err = connect_mysql(&conn)
+            .await
+            .expect_err("mock 服务端拒绝登录后应返回 connect_failed");
+        assert_eq!(err.0, "connect_failed");
+        assert!(
+            err.1.contains("mock plaintext reached"),
+            "Prefer 应回退明文并收到服务端明文错误，实际：{}",
+            err.1
+        );
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "Prefer 应先尝试 TLS 再回退明文共发起 2 次连接"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn mysql_tls_modes_handle_connection_refused_gracefully() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_port = listener.local_addr().expect("addr").port();
+        drop(listener);
+
+        for mode in [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require] {
+            let conn = make_mysql_conn(closed_port, mode);
+            let err = connect_mysql(&conn)
+                .await
+                .expect_err("连接已关闭端口应返回错误");
+            assert_eq!(err.0, "connect_failed");
         }
     }
 }
