@@ -20,14 +20,15 @@ try {
     & cargo test --locked --manifest-path Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw '单元测试失败。' }
 
-    & cargo build --release --locked -p $binaryName.Replace('.exe', '')
+    $targetTriple = 'x86_64-pc-windows-msvc'
+    & cargo build --release --locked --target $targetTriple -p $binaryName.Replace('.exe', '')
     if ($LASTEXITCODE -ne 0) { throw 'Release 构建失败。' }
 
     $metadata = ((& cargo metadata --locked --no-deps --format-version 1 | Out-String) | ConvertFrom-Json)
     $pkg = @($metadata.packages | Where-Object name -EQ $binaryName.Replace('.exe', ''))[0]
     $version = [string]$pkg.version
 
-    $exePath = Join-Path $repoRoot "target\release\$binaryName"
+    $exePath = Join-Path $repoRoot "target\$targetTriple\release\$binaryName"
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         throw "构建产物不存在：$exePath"
     }

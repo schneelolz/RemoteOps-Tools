@@ -11,7 +11,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-f97316)](Cargo.toml)
-[![Target](https://img.shields.io/badge/target-Windows%20x64%20%28Static%20EXE%29-0ea5e9)](#build--package)
+[![Target](https://img.shields.io/badge/target-Windows%20x64%20%26%20Linux%20x86__64-0ea5e9)](#build--package)
 [![RemoteOps](https://img.shields.io/badge/RemoteOps-Tool%20Center-6366f1)](https://github.com/schneelolz/RemoteOps)
 
 </div>
@@ -27,7 +27,7 @@ When AI agents troubleshoot PostgreSQL, SQL Server, MySQL, Redis, or Windows ser
 | Dimension | Raw PowerShell / CMD | RemoteOps Tools (`db-query` / `host-diag`) |
 |---|---|---|
 | **Parameters & SQL** | Parsed by Shell; fragile with quotes, newlines, `$` | Structured `STDIO JSON-RPC` arguments — **zero Shell escaping** |
-| **Host Dependencies** | Requires `psql`, `sqlcmd`, or ODBC drivers on target | Single static `.exe` — **no installers, no PATH changes** |
+| **Host Dependencies** | Requires `psql`, `sqlcmd`, or ODBC drivers on target | Single static native binary (Windows `.exe` / Linux ELF) — **no installers, no PATH changes** |
 | **Credential Safety** | Easy to leak in command history or temp scripts | Credentials live **in memory for one call only** — never written to disk |
 | **Graceful Fallback** | Inconsistent CLI errors stall AI agents | Standardized MCP `isError: true` reasons — **clean fallback to PowerShell/CLI** |
 
@@ -42,9 +42,9 @@ When AI agents troubleshoot PostgreSQL, SQL Server, MySQL, Redis, or Windows ser
 
 ## Included Tools
 
-### 1. `db-query` (`remoteops-db-tool.exe`)
+### 1. `db-query` (`remoteops-db-tool` / `remoteops-db-tool.exe`)
 
-Single-file database diagnostics & query runner with native Rust drivers compiled in: **PostgreSQL** (`tokio-postgres`), **SQL Server** (`tiberius`), **MySQL / MariaDB** (`mysql_async`), **SQLite 3** (`rusqlite` bundled), and **Redis** (`redis`).
+Single-file database diagnostics & query runner with native Rust drivers compiled in: **PostgreSQL** (`tokio-postgres`), **SQL Server 2008+** (`tiberius` with `tds73` & `sql-browser-tokio` named instances), **MySQL / MariaDB** (`mysql_async` with pure-Rust `rustls` + `ring` TLS), **SQLite 3** (`rusqlite` bundled), and **Redis** (`redis`).
 
 | Tool | Risk | Description |
 |---|---|---|
@@ -58,14 +58,20 @@ Single-file database diagnostics & query runner with native Rust drivers compile
 | `redis_get_value` | Read-only | Read-only inspection of String / Hash / List / Set / ZSet keys |
 | `redis_exec` | Write / General | Execute structured Redis commands with zero Shell escaping |
 
-#### Auth & TLS Support
+#### Auth, Named Instances & TLS Support
 
 - **Authentication (`auth_mode`)**:
   - `password` (default): PostgreSQL / SQL Server / MySQL username & password
-  - `windows_integrated`: SQL Server Windows Integrated Auth (uses current process identity, passwordless)
-  - `windows`: Explicit Windows domain/local credentials (SQL Server)
+  - `windows_integrated`: SQL Server Windows Integrated Auth (uses current process identity, passwordless, Windows hosts only)
+  - `windows`: Explicit Windows domain/local credentials (SQL Server, Windows hosts only)
   - SQLite mode only requires the local `.db` / `.sqlite` path in `database` (no `host`/`port`/`username`/`password`).
-- **TLS (`tls_mode`)**: `disable`, `prefer`, `require`, plus `trust_server_certificate` (default `true` for internal self-signed certs).
+- **SQL Server Compatibility & Named Instances**:
+  - Supports **SQL Server 2008+** via TDS 7.3 (`tds73`).
+  - Supports named instances in `host` (e.g. `127.0.0.1\SQLEXPRESS` or `SERVER\INST`), automatically resolved via **SQL Browser** (UDP 1434) when no custom non-default port is passed.
+- **TLS (`tls_mode`)**:
+  - Supports `disable`, `prefer` (auto-fallback to plaintext where supported), and `require`, plus `trust_server_certificate` (default `true` for internal self-signed certs).
+  - MySQL / MariaDB, PostgreSQL, SQL Server, and Redis all use pure-Rust **TLS 1.2+** (`rustls` + `ring`, zero OpenSSL dependency).
+  - **Legacy SQL Server TLS boundary**: If a target SQL Server only supports legacy TLS 1.0/1.1, set `tls_mode: "disable"` (if plaintext login is allowed) or fall back to `sqlcmd`.
 
 #### Example Payloads
 
@@ -101,40 +107,53 @@ Single-file database diagnostics & query runner with native Rust drivers compile
 
 ---
 
-### 2. `host-diag` (`remoteops-host-tool.exe`)
+### 2. `host-diag` (`remoteops-host-tool` / `remoteops-host-tool.exe`)
 
-Single-file read-only Windows host diagnostics utility using native Win32 APIs and an async network stack — eliminating PowerShell encoding issues, truncated tables, proxy interference, and slow large-log reads.
+Single-file read-only cross-platform host diagnostics utility supporting **Windows x64** (native Win32 APIs) and **Linux x86_64** (native `/proc` & systemd unit parsing, zero external commands such as `systemctl`/`ss`/`netstat`/`lsof`) — eliminating shell encoding issues, truncated tables, proxy interference, and slow large-log reads.
 
 | Tool | Risk | Description |
 |---|---|---|
 | `host_summary` | Read-only | OS version, uptime, CPU, memory, per-volume free disk space, and NIC IP addresses in one call |
-| `list_services` | Read-only | Windows services with status, PID, start type, binary path, and name/status filtering |
-| `list_ports` | Read-only | Listening TCP/UDP ports mapped to PID, process name, and executable path |
-| `inspect_processes` | Read-only | Process list (PID/PPID/memory/CPU/command line); pass `locked_path` to identify processes locking a file |
-| `tail_log` | Read-only | Reverse-read last N lines from large log files with keyword/regex match, context, UTF-8/GBK auto-detection, and redaction |
+| `list_services` | Read-only | Windows services (SCM API) or Linux systemd `.service` units & `/proc/<pid>/cgroup` state/PID with name/status filtering and redaction |
+| `list_ports` | Read-only | Listening TCP/UDP ports mapped to PID, process name, and executable path (Win32 IP Helper / Linux `/proc/net/*` + `/proc/<pid>/fd`) |
+| `inspect_processes` | Read-only | Process list (PID/PPID/memory/CPU/command line); pass `locked_path` to identify processes locking a file (Windows Restart Manager / Linux `/proc/<pid>/fd`) |
+| `tail_log` | Read-only | Reverse-read last N lines within a bounded **4 MiB** tail window with keyword/regex match, context, **UTF-8 / GB18030 / UTF-16LE / UTF-16BE** auto-detection, and redaction |
 | `probe_network` | Read-only | Clean TCP port check, DNS lookup, TLS certificate expiry check, and read-only HTTP GET/HEAD |
 
 ---
 
 ## Build & Package
 
-Managed as a Cargo workspace with one-command release builds, optional EV Authenticode signing, and Tool Center ZIP packaging:
+Managed as a Cargo workspace with one-command release builds and Tool Center ZIP packaging for both Windows x64 and Linux x86_64. The RemoteOps Tool Center always verifies package **SHA-256** integrity; Windows EV Authenticode signing is an optional release hardening step.
+
+### Windows x64 (`Build-ToolPackage.ps1`)
 
 ```powershell
-# 1. Build & package (release build -> Tool Center ZIP + SHA-256 under dist/)
+# 1. Build & package (static CRT release build for x86_64-pc-windows-msvc -> Tool Center ZIP + SHA-256 under dist/)
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ToolPackage.ps1 -ToolName db-query
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ToolPackage.ps1 -ToolName host-diag
 
-# 2. Optional: sign with local EV code-signing certificate
+# 2. Optional release hardening: sign with local EV code-signing certificate
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ToolPackage.ps1 -ToolName db-query -SignThumbprint <YOUR_CERT_THUMBPRINT>
 ```
 
-Outputs `dist/db-query-<version>-windows-x86_64/db-query-<version>-windows-x86_64.zip` along with byte size and `SHA256`, ready to upload via the RemoteOps Relay Admin UI or `upload_relay_tool_package` + `manage_relay_tools`.
+### Linux x86_64 (`Build-ToolPackage.sh`)
+
+```bash
+# Build & package (release build -> Tool Center ZIP with 0755 executable bit + package-manifest.json under dist/)
+./scripts/Build-ToolPackage.sh db-query
+./scripts/Build-ToolPackage.sh host-diag
+```
+
+Outputs `dist/<tool>-<version>-<os>-x86_64/<tool>-<version>-<os>-x86_64.zip` and `package-manifest.json` (with byte size and `SHA-256`), ready to upload via the RemoteOps Relay Admin UI or `upload_relay_tool_package` + `manage_relay_tools`.
 
 ### Quality Checks
 
 ```powershell
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo check --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 ---
@@ -145,16 +164,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 RemoteOps-Tools/
 ├── Cargo.toml                  # Shared workspace dependencies and versioning
 ├── crates/
-│   └── tool-common/            # Shared STDIO MCP framing, isError passthrough, timeout & redaction helpers
+│   ├── tool-common/            # Shared STDIO MCP framing, isError passthrough, timeout & redaction helpers
+│   └── transfer-proto/         # Standalone experimental protocol prototype (not included in stable release bundles)
 ├── tools/
 │   ├── db-query/               # PostgreSQL / SQL Server / MySQL / SQLite / Redis diagnostics
-│   ├── host-diag/              # Host summary / services / ports / locked-file processes / log tail / network probe
-│   └── fast-transfer*/         # Experimental high-speed transfer crates (not yet in stable release bundles)
+│   ├── host-diag/              # Cross-platform (Windows x64 / Linux x86_64) host diagnostics
+│   └── fast-transfer*/         # Standalone experimental high-speed transfer prototypes (not included in stable release bundles)
 └── scripts/
-    └── Build-ToolPackage.ps1   # Build, optional EV sign, and Tool Center ZIP packager
+    ├── Build-ToolPackage.ps1   # Windows x64 static CRT build, optional EV sign, and Tool Center ZIP packager
+    └── Build-ToolPackage.sh    # Linux x86_64 release build and Tool Center ZIP packager (preserves 0755 bit)
 ```
 
-To add a new tool, create a crate under `tools/<tool-name>/` depending on `tool-common`, keep it **static single-file, UTF-8 output, temp-dir only, zero credentials on disk**, and package with `Build-ToolPackage.ps1`.
+To add a new tool, create a crate under `tools/<tool-name>/` depending on `tool-common`, keep it **static single-file, UTF-8 output, temp-dir only, zero credentials on disk**, and package with `Build-ToolPackage.ps1` (Windows) or `Build-ToolPackage.sh` (Linux).
 
 ---
 
