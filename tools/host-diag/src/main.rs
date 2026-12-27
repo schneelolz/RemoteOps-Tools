@@ -31,7 +31,7 @@ impl HostDiagServer {
 
     #[tool(
         name = "host_summary",
-        description = "一次性采集本机系统体检摘要：OS 版本、开机时长、CPU 核数与使用率、内存占用、各磁盘分区剩余空间及网卡 IP。"
+        description = "Collect a single-call host health summary: OS version, uptime, logical CPU cores & usage, memory usage, per-volume disk space, and NIC IP addresses."
     )]
     async fn host_summary(
         &self,
@@ -46,7 +46,7 @@ impl HostDiagServer {
 
     #[tool(
         name = "list_services",
-        description = "列出 Windows 系统服务状态（运行中/已停止、PID、启动类型及可执行路径），支持按名称关键字与状态过滤。"
+        description = "List system services (Windows SCM / Linux systemd units) with state, PID, startup type, and sanitized binary path; supports name and state filters."
     )]
     async fn list_services(
         &self,
@@ -61,7 +61,7 @@ impl HostDiagServer {
 
     #[tool(
         name = "list_ports",
-        description = "列出本机 TCP/UDP 监听端口及对应的 PID、进程名与可执行路径，可按协议或指定端口号过滤。"
+        description = "List local listening TCP/UDP ports with owning PID, process name, and executable path; supports protocol and port filters."
     )]
     async fn list_ports(&self, Parameters(input): Parameters<ListPortsInput>) -> CallToolResult {
         let timeout = clamp_timeout_secs(input.timeout_secs, 15);
@@ -73,7 +73,7 @@ impl HostDiagServer {
 
     #[tool(
         name = "inspect_processes",
-        description = "查看进程列表（PID、PPID、内存、CPU、exe 路径、完整命令行）；若传入 locked_path，则直接定位正在占用该文件的进程。"
+        description = "Inspect running processes (PID, PPID, memory, CPU, exe, sanitized command line). Pass locked_path to identify processes holding an open handle to that file."
     )]
     async fn inspect_processes(
         &self,
@@ -88,7 +88,7 @@ impl HostDiagServer {
 
     #[tool(
         name = "tail_log",
-        description = "从大日志文件末尾倒序高效读取最后 N 行，支持关键词/正则过滤、上下文行、自动识别 UTF-8/GBK 编码并脱敏敏感字段。"
+        description = "Read the last N lines from a bounded 4 MiB tail window of a log file with keyword/regex filtering, context lines, UTF-8/GB18030/UTF-16 auto-detection, and secret redaction."
     )]
     async fn tail_log(&self, Parameters(input): Parameters<TailLogInput>) -> CallToolResult {
         let timeout = clamp_timeout_secs(input.timeout_secs, 20);
@@ -100,7 +100,7 @@ impl HostDiagServer {
 
     #[tool(
         name = "probe_network",
-        description = "纯净网络与证书探测工具，支持 tcp（端口连通）、dns（域名解析）、tls（证书信息与过期天数）、http（只读 GET/HEAD 探测，绕过系统代理）。"
+        description = "Clean network and certificate probe supporting tcp (port reachability), dns (name resolution), tls (certificate subject & expiry), and http (read-only GET/HEAD bypassing system proxy)."
     )]
     async fn probe_network(
         &self,
@@ -123,7 +123,7 @@ impl ServerHandler for HostDiagServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "RemoteOps 轻量主机综合诊断工具（全只读）：支持系统体检、Windows 服务与监听端口查看、进程及文件占用定位、大日志尾部检索、以及 TCP/DNS/TLS/HTTP 探测。",
+                "RemoteOps lightweight read-only host diagnostic tool (native Windows & Linux collectors): host health summary, system services, listening ports, process/file-lock inspection, large log tailing, and TCP/DNS/TLS/HTTP probes.",
             )
     }
 }

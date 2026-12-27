@@ -289,8 +289,9 @@ async fn probe_http(input: &ProbeNetworkInput) -> Result<Value, (&'static str, S
         })?;
 
     let host_header = format_host_header(&host, port, is_https);
+    let user_agent = concat!("remoteops-host-tool/", env!("CARGO_PKG_VERSION"));
     let req = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: remoteops-host-tool/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
 
     let raw_resp = if is_https {
