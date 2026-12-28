@@ -11,6 +11,8 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-f97316)](Cargo.toml)
+[![Release](https://img.shields.io/github/v/release/schneelolz/RemoteOps-Tools?label=release&color=7387ff)](https://github.com/schneelolz/RemoteOps-Tools/releases)
+[![Glama MCP Server](https://glama.ai/mcp/servers/schneelolz/RemoteOps-Tools/badges/score.svg)](https://glama.ai/mcp/servers/schneelolz/RemoteOps-Tools)
 [![Target](https://img.shields.io/badge/target-Windows%20x64%20%26%20Linux%20x86__64-0ea5e9)](#快速构建与打包)
 [![RemoteOps](https://img.shields.io/badge/RemoteOps-Tool%20Center-6366f1)](https://github.com/schneelolz/RemoteOps)
 
